@@ -59,19 +59,20 @@
 //! [axes]: https://en.wikipedia.org/wiki/Axes_conventions
 //! [trouble]: https://en.wikipedia.org/wiki/Geographic_coordinate_conversion#Coordinate_system_conversion
 //!
-//! # Use of unsafe
+//! # Frame assertions
 //!
-//! Sguaba requires you to use `unsafe` in order to construct most transformations between
-//! coordinate systems (eg,
+//! Some constructors assert a fact about frames that the compiler cannot check (eg,
 //! [`RigidBodyTransform::ecef_to_ned_at`](math::RigidBodyTransform::ecef_to_ned_at) or
-//! [`Orientation::map_as_zero_in`](engineering::Orientation::map_as_zero_in)). This is because
-//! once one of these transforms have been constructed, they allow you to freely convert between
-//! the _types_ representing each coordinate system. Thus, if a transform is constructed with
-//! incorrect parameters, such as giving a coordinate to `ecef_to_ned_at` that does not correspond
-//! to the location of the origin of the `To` [`NedLike`] system, _type_ safety
-//! would be violated. This is a slight abuse of Rust's `unsafe` mechanism, which tends to focus on
-//! memory safety, but has proven to be valuable in highlighting areas where frame of reference
-//! bugs are most likely to manifest.
+//! [`Orientation::map_as_zero_in`](engineering::Orientation::map_as_zero_in)). Once such a
+//! transform exists, it converts freely between the _types_ for each coordinate system, so a
+//! transform built with the wrong parameters, such as a coordinate for `ecef_to_ned_at` that is
+//! not the origin of the `To` [`NedLike`] system, defeats that type safety. Each such constructor
+//! documents the assertion under a `# Frame assertion` heading; its name describes the assertion. A
+//! constructor whose assertion the compiler _can_ verify, such as the identity of a frame with
+//! itself, carries no such heading.
+//!
+//! The crate is `#![forbid(unsafe_code)]`: these are frame assertions, not memory-safety claims,
+//! so a downstream crate can forbid unsafe too.
 //!
 //! # Temporal drift
 //!
@@ -212,13 +213,13 @@
 //! #
 //! // to convert between NED and ECEF, we need a transform between the two.
 //! // this transform depends on where on the globe you are, so it takes the WGS84 position:
-//! // SAFETY: we're claiming that `wgs84` is the location of `PlaneNed`'s origin.
-//! let ecef_to_plane_ned = unsafe { RigidBodyTransform::ecef_to_ned_at(&wgs84) };
+//! // FRAME ASSERTION: we're claiming that `wgs84` is the location of `PlaneNed`'s origin.
+//! let ecef_to_plane_ned = RigidBodyTransform::ecef_to_ned_at(&wgs84);
 //!
 //! // to convert between FRD (which the observation was made in) and NED,
 //! // we just need the plane's orientation, which we have from the instruments!
-//! // SAFETY: we're claiming that the given NED orientation makes up the axes of `PlaneFrd`.
-//! let plane_ned_to_plane_frd = unsafe { orientation_in_ned.map_as_zero_in::<PlaneFrd>() };
+//! // FRAME ASSERTION: we're claiming that the given NED orientation makes up the axes of `PlaneFrd`.
+//! let plane_ned_to_plane_frd = orientation_in_ned.map_as_zero_in::<PlaneFrd>();
 //!
 //! // these transformations can be chained to go from ECEF to NED.
 //! // this chaining would fail to compile if you got the arguments wrong!
@@ -263,14 +264,14 @@
 //! # );
 //! #
 //! // we need to find the ECEF<>NED transform for the plane's location
-//! // SAFETY: we're claiming that `wgs84` is the location of `PlaneNed`'s origin.
-//! let ecef_to_plane_ned = unsafe { RigidBodyTransform::ecef_to_ned_at(&wgs84) };
+//! // FRAME ASSERTION: we're claiming that `wgs84` is the location of `PlaneNed`'s origin.
+//! let ecef_to_plane_ned = RigidBodyTransform::ecef_to_ned_at(&wgs84);
 //! // the plane's orientation in NED is really a rotation and translation in ECEF
 //! let pose_in_ecef = ecef_to_plane_ned * orientation_in_ned;
 //! // that rotation and translation is exactly equal to the FRD of the plane
 //! // we could also have just constructed this rotation directly instead of an `Orientation`
-//! // SAFETY: `PlaneNed` is the orientation of the plane's FRD body axes (ie, `PlaneFrd`).
-//! let ecef_to_frd = unsafe { pose_in_ecef.map_as_zero_in::<PlaneFrd>() };
+//! // FRAME ASSERTION: `PlaneNed` is the orientation of the plane's FRD body axes (ie, `PlaneFrd`).
+//! let ecef_to_frd = pose_in_ecef.map_as_zero_in::<PlaneFrd>();
 //! // and we can apply that transform to the original observation to get it in ECEF
 //! let observation_in_ecef: Coordinate<Ecef> = ecef_to_frd * observation;
 //! // which we can then turn into WGS84 lat/lon/altitude!
@@ -278,6 +279,7 @@
 //! ```
 
 #![no_std]
+#![forbid(unsafe_code)]
 #[cfg(feature = "std")]
 extern crate std;
 
@@ -294,6 +296,7 @@ use systems::{Ecef, EnuLike, FrdLike, NedLike, Wgs84};
 #[macro_use]
 mod coordinate_systems;
 
+mod angular;
 mod coordinates;
 mod directions;
 mod float_math;
@@ -384,4 +387,5 @@ pub mod vector {
     pub type AccelerationVector<In> = Vector<In, typenum::N2>;
 }
 
+pub use angular::AngularVelocity;
 pub use vectors::Vector;

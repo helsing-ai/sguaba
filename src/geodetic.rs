@@ -82,7 +82,7 @@ const GEODETIC_ITER_LIMIT: usize = 20;
 /// Note that across longer time scales, WGS84 drifts, which you can read more about in the
 /// crate-level docs on temporal drift.
 #[derive(Debug, Clone, Copy, PartialEq)]
-#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "serde", derive(Serialize))]
 pub struct Wgs84 {
     // NOTE(jon): note that uom does not guarantee how these angles are normalized -- they might
     // be [-180,180) or [0,360), or something else altogether. we do not normalize them ourselves
@@ -91,6 +91,34 @@ pub struct Wgs84 {
     pub(crate) latitude: Angle,
     pub(crate) longitude: Angle,
     altitude: Length,
+}
+
+// Validate the latitude on deserialize, as `Wgs84::build` does: a latitude outside [-90°, 90°]
+// would produce a nonsensical location and NaN in the geodetic formulas.
+#[cfg(feature = "serde")]
+impl<'de> Deserialize<'de> for Wgs84 {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        struct Fields {
+            latitude: Angle,
+            longitude: Angle,
+            altitude: Length,
+        }
+        let Fields {
+            latitude,
+            longitude,
+            altitude,
+        } = Fields::deserialize(deserializer)?;
+        Wgs84::build(Components {
+            latitude,
+            longitude,
+            altitude,
+        })
+        .ok_or_else(|| serde::de::Error::custom("latitude out of [-90°, 90°]"))
+    }
 }
 
 impl Wgs84 {
@@ -246,12 +274,14 @@ impl Coordinate<Ecef> {
         let lat_phi = wgs84.latitude.get::<radian>();
 
         // https://en.wikipedia.org/wiki/Earth_radius#Prime_vertical
-        let cot_2_phi = 1. / lat_phi.tan().powi(2);
-        let n_phi = SEMI_MAJOR_AXIS / (1. - ECCENTRICITY_SQ / (1. + cot_2_phi)).sqrt();
+        // N = a / sqrt(1 - e² sin²φ), with sin and cos taken once. Reaching
+        // sin²φ through 1/tan²φ passes through infinity at the equator.
+        let (sin_phi, cos_phi) = (lat_phi.sin(), lat_phi.cos());
+        let n_phi = SEMI_MAJOR_AXIS / (1. - ECCENTRICITY_SQ * sin_phi * sin_phi).sqrt();
 
-        let x = (n_phi + height_h) * lat_phi.cos() * lon_lambda.cos();
-        let y = (n_phi + height_h) * lat_phi.cos() * lon_lambda.sin();
-        let z = ((1. - ECCENTRICITY_SQ) * n_phi + height_h) * lat_phi.sin();
+        let x = (n_phi + height_h) * cos_phi * lon_lambda.cos();
+        let y = (n_phi + height_h) * cos_phi * lon_lambda.sin();
+        let z = ((1. - ECCENTRICITY_SQ) * n_phi + height_h) * sin_phi;
 
         Self::from_nalgebra_point(Point3::new(x, y, z))
     }
@@ -482,8 +512,10 @@ impl Coordinate<Ecef> {
         let s = FloatMath::sqrt(FloatMath::powi(i, 2) + n);
 
         // Step 4 & 5
-        let lambda =
-            f64::signum(y) * (FRAC_PI_2 - 2.0 * FloatMath::atan(x / (w + FloatMath::abs(y))));
+        // Longitude is atan2(Y, X), as in the fast path. The paper's half-angle
+        // form divides by `w + |y|`, which is zero on the polar axis and yields
+        // a NaN longitude there.
+        let lambda = FloatMath::atan2(y, x);
         let (phi, h) = if t == 0.0 && n == 0.0 {
             // Step 5
             // The paper states that φ = ±2 arctan(...), so there are two solutions for φ. Reading
@@ -614,9 +646,15 @@ pub(crate) fn central_angle_by_inverse_haversine(
     let delta_lat = lat_b - lat_a;
     let delta_lon = lon_b - lon_a;
 
-    let inner = 1. - FloatMath::cos(delta_lat)
-        + FloatMath::cos(lat_a) * FloatMath::cos(lat_b) * (1. - FloatMath::cos(delta_lon));
-    Angle::new::<radian>(2. * FloatMath::asin(FloatMath::sqrt(inner / 2.)))
+    // The haversine `sin²(x/2)` directly, not `(1 - cos x)/2`: the latter
+    // cancels catastrophically for the small angle differences that dominate
+    // real distances.
+    let hav = |x: f64| {
+        let s = FloatMath::sin(x / 2.);
+        s * s
+    };
+    let h = hav(delta_lat) + FloatMath::cos(lat_a) * FloatMath::cos(lat_b) * hav(delta_lon);
+    Angle::new::<radian>(2. * FloatMath::asin(FloatMath::sqrt(h).min(1.)))
 }
 
 #[cfg(any(test, feature = "approx"))]
