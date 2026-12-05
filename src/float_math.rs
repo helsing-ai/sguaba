@@ -23,7 +23,6 @@ pub(crate) trait FloatMath {
     fn cbrt(self) -> Self;
     fn powi(self, n: i32) -> Self;
     fn abs(self) -> Self;
-    fn copysign(self, sign: Self) -> Self;
 }
 
 #[cfg(feature = "std")]
@@ -82,11 +81,6 @@ impl FloatMath for f64 {
     fn abs(self) -> Self {
         f64::abs(self)
     }
-
-    #[inline]
-    fn copysign(self, sign: Self) -> Self {
-        f64::copysign(self, sign)
-    }
 }
 
 #[cfg(all(not(feature = "std"), feature = "libm"))]
@@ -144,10 +138,5 @@ impl FloatMath for f64 {
     #[inline]
     fn abs(self) -> Self {
         libm::fabs(self)
-    }
-
-    #[inline]
-    fn copysign(self, sign: Self) -> Self {
-        libm::copysign(self, sign)
     }
 }

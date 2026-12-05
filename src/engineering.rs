@@ -57,7 +57,7 @@ pub(crate) struct ObjectCoordinateSystem;
 ///
 /// <div class="warning">
 ///
-/// Note that this type implements `Deserialize` despite having `unsafe` constructors -- this is
+/// Note that this type implements `Deserialize` even though its constructors assert a frame relationship -- this is
 /// because doing otherwise would be extremely unergonomic. However, when deserializing, the
 /// coordinate system of the deserialized value is _not_ checked, so this is a foot-gun to be
 /// mindful of.
@@ -141,10 +141,10 @@ impl<In> Orientation<In> {
         roll: impl Into<Angle>,
     ) -> Self {
         Self {
-            // SAFETY: the object coordinate system is implictly defined, and so if we're told this
+            // FRAME ASSERTION: the object coordinate system is implictly defined, and so if we're told this
             // is the orientation of the object/body axes, then so be it.
             #[allow(deprecated)]
-            inner: unsafe { Rotation::from_tait_bryan_angles(yaw, pitch, roll) },
+            inner: Rotation::from_tait_bryan_angles(yaw, pitch, roll),
         }
     }
 
@@ -173,10 +173,8 @@ impl<In> Orientation<In> {
     ///
     /// // extract quaternion and reconstruct
     /// let (w, i, j, k) = from_angles.to_quaternion();
-    /// // SAFETY: We just extracted the quaternion from a valid orientation
-    /// let from_quat = unsafe {
-    ///     Orientation::<PlaneNed>::from_quaternion(w, i, j, k)
-    /// };
+    /// // FRAME ASSERTION: We just extracted the quaternion from a valid orientation
+    /// let from_quat = Orientation::<PlaneNed>::from_quaternion(w, i, j, k);
     ///
     /// let (y1, p1, r1) = from_angles.to_tait_bryan_angles();
     /// let (y2, p2, r2) = from_quat.to_tait_bryan_angles();
@@ -185,7 +183,7 @@ impl<In> Orientation<In> {
     /// assert_abs_diff_eq!(r1.get::<degree>(), r2.get::<degree>(), epsilon = 1e-10);
     /// ```
     ///
-    /// # Safety
+    /// # Frame assertion
     ///
     /// The quaternion must be non-zero (ie, not `(0, 0, 0, 0)`).
     /// A zero quaternion has no meaningful rotation associated with it.
@@ -195,9 +193,9 @@ impl<In> Orientation<In> {
     /// [versor]: https://en.wikipedia.org/wiki/Versor
     #[doc(alias = "from_versor")]
     #[must_use]
-    pub unsafe fn from_quaternion(w: f64, i: f64, j: f64, k: f64) -> Self {
+    pub fn from_quaternion(w: f64, i: f64, j: f64, k: f64) -> Self {
         Self {
-            inner: unsafe { Rotation::from_quaternion(w, i, j, k) },
+            inner: Rotation::from_quaternion(w, i, j, k),
         }
     }
 
@@ -309,7 +307,7 @@ impl<In> Orientation<In> {
     /// Or, if you prefer a more mathematical description: this defines the pose of the whole
     /// coordinate system `To` _in_ `In`.
     ///
-    /// # Safety
+    /// # Frame assertion
     ///
     /// <div class="warning">
     ///
@@ -352,7 +350,7 @@ impl<In> Orientation<In> {
     /// // to get the absolute bearing of the observation (ie, with respect to North and horizon),
     /// // we can use map_as_zero_in to obtain a transformation from PlaneNed to PlaneFrd, and
     /// // then invert it to go from PlaneFrd to PlaneNed:
-    /// let plane_frd_to_ned = unsafe { orientation.map_as_zero_in::<PlaneFrd>() }.inverse();
+    /// let plane_frd_to_ned = orientation.map_as_zero_in::<PlaneFrd>().inverse();
     ///
     /// // applying that transform gives us the translated coordinate
     /// let observation_in_ned = plane_frd_to_ned.transform(observation);
@@ -360,7 +358,7 @@ impl<In> Orientation<In> {
     #[doc(alias = "as_transform_to")]
     #[doc(alias = "defines_pose_of")]
     #[must_use]
-    pub unsafe fn map_as_zero_in<To>(self) -> Rotation<In, To> {
+    pub fn map_as_zero_in<To>(self) -> Rotation<In, To> {
         Rotation {
             inner: self.inner.inner,
             from: self.inner.from,
@@ -383,9 +381,9 @@ impl<In> Orientation<In> {
     /// system!(struct PlaneNedFromCrate1 using NED);
     /// system!(struct PlaneNedFromCrate2 using NED);
     ///
-    /// // SAFETY: these are truly the same thing just defined in different places
-    /// unsafe impl EquivalentTo<PlaneNedFromCrate1> for PlaneNedFromCrate2 {}
-    /// unsafe impl EquivalentTo<PlaneNedFromCrate2> for PlaneNedFromCrate1 {}
+    /// // FRAME ASSERTION: these are truly the same thing just defined in different places
+    /// impl EquivalentTo<PlaneNedFromCrate1> for PlaneNedFromCrate2 {}
+    /// impl EquivalentTo<PlaneNedFromCrate2> for PlaneNedFromCrate1 {}
     ///
     /// let orientation_in_1 = Orientation::<PlaneNedFromCrate1>::from_tait_bryan_angles(
     ///     Angle::new::<degree>(90.),
@@ -575,7 +573,7 @@ impl<From, To> Mul<Orientation<To>> for RigidBodyTransform<From, To> {
 ///
 /// <div class="warning">
 ///
-/// Note that this type implements `Deserialize` despite having `unsafe` constructors -- this is
+/// Note that this type implements `Deserialize` even though its constructors assert a frame relationship -- this is
 /// because doing otherwise would be extremely unergonomic. However, when deserializing, the
 /// coordinate system of the deserialized value is _not_ checked, so this is a foot-gun to be
 /// mindful of.
@@ -610,9 +608,9 @@ impl<In> Pose<In> {
     #[must_use]
     pub fn new(position: Coordinate<In>, orientation: Orientation<In>) -> Self {
         Self {
-            // SAFETY: the object coordinate system is implictly defined, and so if we're told this
+            // FRAME ASSERTION: the object coordinate system is implictly defined, and so if we're told this
             // is the position and orientation of the object/body axes, then so be it.
-            inner: unsafe {
+            inner: {
                 RigidBodyTransform::new(Vector::from(position), orientation.map_as_zero_in())
             },
         }
@@ -654,7 +652,7 @@ impl<In> Pose<In> {
     /// coordinate system axes) "point" in that direction in `In`. Which in turn means that the
     /// object's orientation in `In` "maps as zero" in the body system.
     ///
-    /// # Safety
+    /// # Frame assertion
     ///
     /// <div class="warning">
     ///
@@ -664,9 +662,9 @@ impl<In> Pose<In> {
     /// between, say, FRD and NED coordinate systems, so there must be a declaration _somewhere_
     /// about how they map to each other. That's this method.
     ///
-    /// It is marked as `unsafe` because creating a transform erroneously will allow converting
-    /// between type-safe wrappers _without_ doing the correct corrections to their embedded data,
-    /// thus defeating the type safety elsewhere.
+    /// This asserts a frame relationship: creating a transform erroneously will convert between
+    /// type-safe wrappers _without_ the correct corrections to their embedded data, defeating the
+    /// type safety elsewhere.
     ///
     /// </div>
     ///
@@ -707,7 +705,7 @@ impl<In> Pose<In> {
     /// // to get the location of the observation with respect to NED, we can use map_as_zero_in
     /// // to obtain a transformation from PlaneNed to PlaneFrd, and then invert it to go from
     /// // PlaneFrd to PlaneNed:
-    /// let plane_frd_to_ned = unsafe { pose.map_as_zero_in::<PlaneFrd>() }.inverse();
+    /// let plane_frd_to_ned = pose.map_as_zero_in::<PlaneFrd>().inverse();
     ///
     /// // applying that transform gives us the translated coordinate
     /// let observation_in_ned = plane_frd_to_ned.transform(observation);
@@ -721,7 +719,7 @@ impl<In> Pose<In> {
     #[doc(alias = "defines_pose_of")]
     #[doc(alias = "is_position_and_facing_direction_of")]
     #[must_use]
-    pub unsafe fn map_as_zero_in<To>(self) -> RigidBodyTransform<In, To> {
+    pub fn map_as_zero_in<To>(self) -> RigidBodyTransform<In, To> {
         RigidBodyTransform {
             inner: self.inner.inner,
             from: self.inner.from,
@@ -745,9 +743,9 @@ impl<In> Pose<In> {
     /// system!(struct PlaneNedFromCrate1 using NED);
     /// system!(struct PlaneNedFromCrate2 using NED);
     ///
-    /// // SAFETY: these are truly the same thing just defined in different places
-    /// unsafe impl EquivalentTo<PlaneNedFromCrate1> for PlaneNedFromCrate2 {}
-    /// unsafe impl EquivalentTo<PlaneNedFromCrate2> for PlaneNedFromCrate1 {}
+    /// // FRAME ASSERTION: these are truly the same thing just defined in different places
+    /// impl EquivalentTo<PlaneNedFromCrate1> for PlaneNedFromCrate2 {}
+    /// impl EquivalentTo<PlaneNedFromCrate2> for PlaneNedFromCrate1 {}
     ///
     /// let position_in_1 = coordinate! {
     ///     n = Length::new::<meter>(1.),
@@ -974,13 +972,13 @@ mod tests {
 
         // And the pilot knows from pilot school, that the pose NED of the plane is defined by the WGS84 coordinate.
         // Also, the pilot knows that ECEF is a cartesian representation of WGS84.
-        let ecef_to_plane_ned = unsafe { RigidBodyTransform::ecef_to_ned_at(&wgs84) };
+        let ecef_to_plane_ned = RigidBodyTransform::ecef_to_ned_at(&wgs84);
 
         // Option 1: Transformation in world.
 
         // Now the pilot also needs to account for the planes orientation in NED.
         // This is done by creating a rotation transform
-        let plane_ned_to_plane_frd = unsafe { orientation_in_ned.map_as_zero_in::<PlaneFrd>() };
+        let plane_ned_to_plane_frd = orientation_in_ned.map_as_zero_in::<PlaneFrd>();
 
         // Chaining them together results in the transformation from ECEF to FRD
         let world_to_plane_frd = ecef_to_plane_ned.and_then(plane_ned_to_plane_frd);
@@ -995,8 +993,7 @@ mod tests {
         // Alternatively the pilot could create the pose of the plane in world as
         let pose_in_world = ecef_to_plane_ned.inverse_transform(orientation_in_ned);
         // And then create the transformation from it
-        let transformation_world_to_frd_eng2 =
-            unsafe { pose_in_world.map_as_zero_in::<PlaneFrd>() };
+        let transformation_world_to_frd_eng2 = pose_in_world.map_as_zero_in::<PlaneFrd>();
 
         let observation_in_world_eng2 =
             transformation_world_to_frd_eng2.inverse_transform(observation);
@@ -1006,14 +1003,12 @@ mod tests {
         // Option 3: Transformations all the way.
 
         // If the pilot studied math and just wants to use transformations
-        let ecef_to_ned = unsafe { RigidBodyTransform::<Ecef, PlaneNed>::ecef_to_ned_at(&wgs84) };
-        let ned_to_frd = unsafe {
-            Rotation::tait_bryan_builder()
-                .yaw(d(0.))
-                .pitch(d(45.))
-                .roll(d(0.))
-                .build()
-        };
+        let ecef_to_ned = RigidBodyTransform::<Ecef, PlaneNed>::ecef_to_ned_at(&wgs84);
+        let ned_to_frd = Rotation::tait_bryan_builder()
+            .yaw(d(0.))
+            .pitch(d(45.))
+            .roll(d(0.))
+            .build();
         // Think of matrix multiplication
         let ecef_to_frd = ecef_to_ned * ned_to_frd;
         let observation_in_world_math = ecef_to_frd.inverse_transform(observation);
@@ -1057,12 +1052,12 @@ mod tests {
             .build();
 
         // Now both pilots can get the pose of their plane in the world
-        let ecef_to_plane_a_ned = unsafe { RigidBodyTransform::ecef_to_ned_at(&position_plane_a) };
+        let ecef_to_plane_a_ned = RigidBodyTransform::ecef_to_ned_at(&position_plane_a);
         let pose_plane_a_in_world =
             ecef_to_plane_a_ned.inverse_transform(orientation_plane_a_in_ned);
 
         let ecef_to_plane_b_ned =
-            unsafe { RigidBodyTransform::<Ecef, PlaneBNed>::ecef_to_ned_at(&position_plane_b) };
+            RigidBodyTransform::<Ecef, PlaneBNed>::ecef_to_ned_at(&position_plane_b);
         let pose_plane_b_in_world =
             ecef_to_plane_b_ned.inverse_transform(orientation_plane_b_in_ned);
 
@@ -1080,8 +1075,7 @@ mod tests {
         assert_eq!(free_space_distance, free_space_distance_from_pose);
 
         // Question 2: What is the pose of one airplane with respect to the other?
-        let plane_a_frd_to_ecef =
-            unsafe { pose_plane_a_in_world.map_as_zero_in::<PlaneFrd>() }.inverse();
+        let plane_a_frd_to_ecef = pose_plane_a_in_world.map_as_zero_in::<PlaneFrd>().inverse();
         let pose_plane_b_for_plane_a = plane_a_frd_to_ecef.inverse_transform(pose_plane_b_in_world);
         // If the pilot wants the transformation from Plane A FRD to plane B FRD, there it can be constructed directly without this pose.
 
@@ -1161,13 +1155,11 @@ mod tests {
 
     #[test]
     fn orientation_inverse_works() {
-        let ned_to_frd = unsafe {
-            Rotation::<PlaneNed, PlaneFrd>::tait_bryan_builder()
-                .yaw(d(45.))
-                .pitch(d(85.))
-                .roll(d(150.))
-                .build()
-        };
+        let ned_to_frd = Rotation::<PlaneNed, PlaneFrd>::tait_bryan_builder()
+            .yaw(d(45.))
+            .pitch(d(85.))
+            .roll(d(150.))
+            .build();
         let frd_to_ned = ned_to_frd.inverse();
 
         let frd = coordinate!(f = m(42.), r = m(69.), d = m(99.); in PlaneFrd);
@@ -1181,16 +1173,14 @@ mod tests {
     #[test]
     fn pose_multiplication_works() {
         // Transforms a NED to an FRD coordinate of an object with this yaw, pitch, roll.
-        let ned_to_frd = unsafe {
-            RigidBodyTransform::<PlaneNed, PlaneFrd>::new(
-                Vector::<PlaneNed>::zero(),
-                Rotation::tait_bryan_builder()
-                    .yaw(d(90.))
-                    .pitch(d(90.))
-                    .roll(d(0.))
-                    .build(),
-            )
-        };
+        let ned_to_frd = RigidBodyTransform::<PlaneNed, PlaneFrd>::new(
+            Vector::<PlaneNed>::zero(),
+            Rotation::tait_bryan_builder()
+                .yaw(d(90.))
+                .pitch(d(90.))
+                .roll(d(0.))
+                .build(),
+        );
 
         let wgs84 = Wgs84::build(Wgs84Components {
             latitude: d(52.),
@@ -1200,7 +1190,7 @@ mod tests {
         .expect("latitude is in-range");
 
         // Define the pose of a NED at a specific location. This is where altitude comes in.
-        let ecef_to_ned = unsafe { RigidBodyTransform::<Ecef, PlaneNed>::ecef_to_ned_at(&wgs84) };
+        let ecef_to_ned = RigidBodyTransform::<Ecef, PlaneNed>::ecef_to_ned_at(&wgs84);
 
         // Chains both transformations to transform a ECEF coordinate to a Frd Coordinate via NED.
         let ecef_to_frd = ecef_to_ned * ned_to_frd;
@@ -1270,28 +1260,24 @@ mod tests {
         // Now test if we can go to another FRD
 
         // Pose of a second frd in another ned
-        let ned_to_frd_2 = unsafe {
-            RigidBodyTransform::<PlaneBNed, SensorFrd>::new(
-                Vector::<PlaneBNed>::zero(),
-                Rotation::tait_bryan_builder()
-                    .yaw(d(-45.))
-                    .pitch(d(0.))
-                    .roll(d(0.))
-                    .build(),
-            )
-        };
+        let ned_to_frd_2 = RigidBodyTransform::<PlaneBNed, SensorFrd>::new(
+            Vector::<PlaneBNed>::zero(),
+            Rotation::tait_bryan_builder()
+                .yaw(d(-45.))
+                .pitch(d(0.))
+                .roll(d(0.))
+                .build(),
+        );
 
         // NED of the other FRDs object
-        let ecef_to_ned_2 = unsafe {
-            RigidBodyTransform::<Ecef, PlaneBNed>::ecef_to_ned_at(
-                &Wgs84::build(Wgs84Components {
-                    latitude: d(54.),
-                    longitude: d(-3.67),
-                    altitude: m(0.),
-                })
-                .expect("latitude is in-range"),
-            )
-        };
+        let ecef_to_ned_2 = RigidBodyTransform::<Ecef, PlaneBNed>::ecef_to_ned_at(
+            &Wgs84::build(Wgs84Components {
+                latitude: d(54.),
+                longitude: d(-3.67),
+                altitude: m(0.),
+            })
+            .expect("latitude is in-range"),
+        );
 
         let ecef_to_frd_2 = ecef_to_ned_2 * ned_to_frd_2;
 
@@ -1319,7 +1305,7 @@ mod tests {
 
     #[test]
     fn orientation_quaternion_identity() {
-        let identity = unsafe { Orientation::<PlaneNed>::from_quaternion(1.0, 0.0, 0.0, 0.0) };
+        let identity = Orientation::<PlaneNed>::from_quaternion(1.0, 0.0, 0.0, 0.0);
         assert_eq!(identity, Orientation::<PlaneNed>::aligned());
     }
 
@@ -1344,7 +1330,7 @@ mod tests {
             .build();
 
         let (w, i, j, k) = from_angles.to_quaternion();
-        let from_quat = unsafe { Orientation::<PlaneNed>::from_quaternion(w, i, j, k) };
+        let from_quat = Orientation::<PlaneNed>::from_quaternion(w, i, j, k);
 
         let (y1, p1, r1) = from_angles.to_tait_bryan_angles();
         let (y2, p2, r2) = from_quat.to_tait_bryan_angles();
