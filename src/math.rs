@@ -23,7 +23,7 @@ use crate::geodetic::Wgs84;
 use crate::systems::EquivalentTo;
 use crate::vectors::{LengthBasedComponents, Vector};
 use crate::{
-    Bearing, CoordinateSystem, Isometry3, UnitQuaternion,
+    Bearing, CoordinateSystem, Isometry3, Quaternion, UnitQuaternion, Vector3,
     systems::{EnuLike, NedLike},
 };
 use core::convert::From;
@@ -87,8 +87,8 @@ use crate::{engineering, systems::FrdLike};
 /// [rotation transform]: https://en.wikipedia.org/wiki/Rotation
 /// [unit quaternion]: https://en.wikipedia.org/wiki/Versor
 #[derive(Debug)]
-#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
-// don't require From/To: Serialize/Deserialize since we skip it anyway
+#[cfg_attr(feature = "serde", derive(Serialize))]
+// don't require From/To: Serialize since we skip it anyway
 #[cfg_attr(feature = "serde", serde(bound = ""))]
 // no need for the "inner": indirection
 #[cfg_attr(feature = "serde", serde(transparent))]
@@ -117,6 +117,34 @@ pub struct Rotation<From, To> {
     pub(crate) to: PhantomData<To>,
 }
 
+/// `q` scaled to unit length. A unit `q` keeps its bits. `None` for a zero or non-finite `q`.
+fn unit(q: Quaternion) -> Option<UnitQuaternion> {
+    let scale = q.coords.amax();
+    if scale == 0.0 || !q.coords.iter().all(|c| c.is_finite()) {
+        return None;
+    }
+    if (q.norm_squared() - 1.).abs() <= 1e-12 {
+        return Some(UnitQuaternion::new_unchecked(q));
+    }
+    Some(UnitQuaternion::new_normalize(q / scale))
+}
+
+#[cfg(feature = "serde")]
+fn deserialized<E: serde::de::Error>(q: Quaternion) -> Result<UnitQuaternion, E> {
+    unit(q).ok_or_else(|| E::custom("the quaternion is zero or not finite"))
+}
+
+#[cfg(feature = "serde")]
+impl<'de, From, To> Deserialize<'de> for Rotation<From, To> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Ok(Self {
+            inner: deserialized(Quaternion::deserialize(deserializer)?)?,
+            from: PhantomData,
+            to: PhantomData,
+        })
+    }
+}
+
 // manual impls of Clone and Copy to avoid requiring In: Copy + Clone
 impl<From, To> Clone for Rotation<From, To> {
     fn clone(&self) -> Self {
@@ -127,7 +155,8 @@ impl<From, To> Copy for Rotation<From, To> {}
 
 impl<From, To> PartialEq<Self> for Rotation<From, To> {
     fn eq(&self, other: &Self) -> bool {
-        self.inner.eq(&other.inner)
+        // `q` and `-q` are one rotation.
+        self.inner.coords == other.inner.coords || self.inner.coords == -other.inner.coords
     }
 }
 
@@ -318,6 +347,53 @@ where
 }
 
 impl<From, To> Rotation<From, To> {
+    /// Constructs a rotation from a rotation vector: an axis scaled by an angle in radians.
+    ///
+    /// `from_rotation_vector(v)` is [`Rotation::from_quaternion`] of `exp(v)`, and
+    /// [`Rotation::to_rotation_vector`] is its inverse.
+    ///
+    /// # Safety
+    ///
+    /// The rotation vector must rotate from `From` to `To`, as for [`Rotation::from_quaternion`].
+    #[must_use]
+    pub unsafe fn from_rotation_vector(axis_angle: [f64; 3]) -> Self {
+        // `sin(θ/2)/θ` keeps an angle that `from_scaled_axis` would round to zero.
+        let v = Vector3::from(axis_angle);
+        let theta = v.norm();
+        let (w, scale) = match theta {
+            0. => (1., 0.),
+            _ => (
+                FloatMath::cos(theta / 2.),
+                FloatMath::sin(theta / 2.) / theta,
+            ),
+        };
+        Self {
+            inner: UnitQuaternion::new_normalize(Quaternion::from_parts(w, v * scale)).inverse(),
+            from: PhantomData,
+            to: PhantomData,
+        }
+    }
+
+    /// The rotation vector of [`Rotation::from_rotation_vector`], with an angle in `[0, π]`.
+    #[must_use]
+    pub fn to_rotation_vector(&self) -> [f64; 3] {
+        // `scaled_axis` is zero for a quaternion with no axis, which a NaN one has.
+        if self.inner.coords.iter().any(|c| c.is_nan()) {
+            return [f64::NAN; 3];
+        }
+        self.inner.inverse().scaled_axis().into()
+    }
+
+    /// The same rotation with a quaternion of unit length. Rounding moves a quaternion off unit
+    /// length over many compositions.
+    #[must_use]
+    pub fn renormalized(&self) -> Self {
+        Self {
+            inner: UnitQuaternion::new_normalize(self.inner.into_inner()),
+            ..*self
+        }
+    }
+
     /// Constructs a rotation between two [`CoordinateSystem`]s using ([intrinsic]) yaw, pitch, and
     /// roll [Tait-Bryan angles][tb].
     ///
@@ -604,10 +680,14 @@ impl<From, To> Rotation<From, To> {
     /// The value for `t` is not restricted to the range [0, 1].
     #[must_use]
     pub fn nlerp(&self, rhs: &Self, t: f64) -> Self {
+        // `q` and `-q` are one rotation, and the blend needs the one nearer `self`.
+        let rhs = match self.inner.coords.dot(&rhs.inner.coords) < 0. {
+            true => UnitQuaternion::new_unchecked(-rhs.inner.into_inner()),
+            false => rhs.inner,
+        };
         Self {
-            inner: self.inner.nlerp(&rhs.inner, t),
-            from: self.from,
-            to: self.to,
+            inner: self.inner.nlerp(&rhs, t),
+            ..*self
         }
     }
 
@@ -683,21 +763,35 @@ impl<From, To> Rotation<From, To> {
     ///    Non-unit quaternions (which don't represent rotations or orientations) are normalized
     ///    internally and may change their meaning.
     ///
+    /// A non-finite quaternion gives a NaN rotation. [`Rotation::try_from_quaternion`] returns
+    /// `None` instead.
+    ///
     /// [versor]: https://en.wikipedia.org/wiki/Versor
     #[doc(alias = "from_versor")]
     #[must_use]
     pub unsafe fn from_quaternion(w: f64, i: f64, j: f64, k: f64) -> Self {
-        debug_assert_ne!(
-            [w, i, j, k],
-            [0.0, 0.0, 0.0, 0.0],
-            "Quaternion must be non-zero"
-        );
-        let from_to = UnitQuaternion::new_normalize(nalgebra::Quaternion::new(w, i, j, k));
+        debug_assert_ne!([w, i, j, k], [0.; 4], "Quaternion must be non-zero");
+        let nan = UnitQuaternion::new_unchecked(Quaternion::from([f64::NAN; 4]));
         Self {
-            inner: from_to.inverse(),
-            from: PhantomData::<From>,
-            to: PhantomData::<To>,
+            inner: unit(Quaternion::new(w, i, j, k)).map_or(nan, |q| q.inverse()),
+            from: PhantomData,
+            to: PhantomData,
         }
+    }
+
+    /// [`Rotation::from_quaternion`], or `None` for a zero or non-finite quaternion.
+    ///
+    /// # Safety
+    ///
+    /// The quaternion must rotate from `From` to `To`, as for [`Rotation::from_quaternion`].
+    #[doc(alias = "try_from_versor")]
+    #[must_use]
+    pub unsafe fn try_from_quaternion(w: f64, i: f64, j: f64, k: f64) -> Option<Self> {
+        Some(Self {
+            inner: unit(Quaternion::new(w, i, j, k))?.inverse(),
+            from: PhantomData,
+            to: PhantomData,
+        })
     }
 
     /// Returns the components of the [unit quaternion] that rotates from `From` to `To` as
@@ -862,7 +956,8 @@ impl<From, To> AbsDiffEq<Self> for Rotation<From, To> {
     }
 
     fn abs_diff_eq(&self, other: &Self, epsilon: Self::Epsilon) -> bool {
-        self.inner.abs_diff_eq(&other.inner, epsilon)
+        let (q, r) = (self.inner.into_inner(), other.inner.into_inner());
+        q.abs_diff_eq(&r, epsilon) || q.abs_diff_eq(&-r, epsilon)
     }
 }
 
@@ -878,7 +973,8 @@ impl<From, To> RelativeEq for Rotation<From, To> {
         epsilon: Self::Epsilon,
         max_relative: Self::Epsilon,
     ) -> bool {
-        self.inner.relative_eq(&other.inner, epsilon, max_relative)
+        let (q, r) = (self.inner.into_inner(), other.inner.into_inner());
+        q.relative_eq(&r, epsilon, max_relative) || q.relative_eq(&-r, epsilon, max_relative)
     }
 }
 
@@ -990,8 +1086,8 @@ where
 ///
 /// [isometry]: https://en.wikipedia.org/wiki/Rigid_transformation
 #[derive(Debug)]
-#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
-// don't require From/To: Serialize/Deserialize since we skip it anyway
+#[cfg_attr(feature = "serde", derive(Serialize))]
+// don't require From/To: Serialize since we skip it anyway
 #[cfg_attr(feature = "serde", serde(bound = ""))]
 // no need for the "inner": indirection
 #[cfg_attr(feature = "serde", serde(transparent))]
@@ -1004,6 +1100,19 @@ pub struct RigidBodyTransform<From, To> {
     pub(crate) from: PhantomData<From>,
     #[cfg_attr(feature = "serde", serde(skip))]
     pub(crate) to: PhantomData<To>,
+}
+
+#[cfg(feature = "serde")]
+impl<'de, From, To> Deserialize<'de> for RigidBodyTransform<From, To> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let mut inner = Isometry3::deserialize(deserializer)?;
+        inner.rotation = deserialized(inner.rotation.into_inner())?;
+        Ok(Self {
+            inner,
+            from: PhantomData,
+            to: PhantomData,
+        })
+    }
 }
 
 // manual impls of Clone and Copy to avoid requiring In: Copy + Clone
@@ -3348,5 +3457,109 @@ mod tests {
         let acc_rev_transformed: AccelerationVector<PlaneFrd> = transform * expected_acc;
         assert_relative_eq!(acc_rev_rotated, acc);
         assert_relative_eq!(acc_rev_transformed, acc);
+    }
+
+    fn quaternion(w: f64, i: f64, j: f64, k: f64) -> Rotation<PlaneNed, PlaneFrd> {
+        unsafe { Rotation::from_quaternion(w, i, j, k) }
+    }
+
+    #[test]
+    fn a_quaternion_and_its_negation_are_one_rotation() {
+        let (q, minus_q) = (quaternion(0.8, 0.6, 0., 0.), quaternion(-0.8, -0.6, 0., 0.));
+        assert_eq!(q, minus_q);
+        assert_abs_diff_eq!(q, minus_q);
+        assert_relative_eq!(q, minus_q);
+        assert_relative_eq!(q.nlerp(&minus_q, 0.5), q);
+    }
+
+    #[test]
+    fn from_quaternion_takes_a_quaternion_of_any_scale() {
+        let unit = quaternion(0.8, 0.6, 0., 0.);
+        assert_relative_eq!(quaternion(0.8e200, 0.6e200, 0., 0.), unit);
+        assert_relative_eq!(quaternion(0.8e-200, 0.6e-200, 0., 0.), unit);
+    }
+
+    #[test]
+    fn from_quaternion_of_a_nan_is_a_nan_rotation() {
+        let (w, i, j, k) = quaternion(f64::NAN, 0., 0., 0.).to_quaternion();
+        assert!([w, i, j, k].iter().all(|c| c.is_nan()));
+    }
+
+    #[test]
+    fn try_from_quaternion_rejects_a_zero_or_non_finite_quaternion() {
+        for q in [[0.; 4], [f64::NAN, 0., 0., 0.], [f64::INFINITY, 0., 0., 0.]] {
+            let rotation = unsafe {
+                Rotation::<PlaneNed, PlaneFrd>::try_from_quaternion(q[0], q[1], q[2], q[3])
+            };
+            assert!(rotation.is_none(), "{q:?}");
+        }
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn deserialize_keeps_a_unit_quaternion() {
+        let rotation = unsafe {
+            Rotation::<PlaneNed, PlaneFrd>::tait_bryan_builder()
+                .yaw(d(30.))
+                .pitch(d(20.))
+                .roll(d(10.))
+                .build()
+        };
+        let yaml = serde_yaml::to_string(&rotation).unwrap();
+        let back: Rotation<PlaneNed, PlaneFrd> = serde_yaml::from_str(&yaml).unwrap();
+        assert_eq!(back.to_quaternion(), rotation.to_quaternion());
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn deserialize_normalises_a_quaternion() {
+        let rotation: Rotation<PlaneNed, PlaneFrd> = serde_yaml::from_str("[0, 0, 0, 2]").unwrap();
+        assert_relative_eq!(rotation, quaternion(1., 0., 0., 0.));
+
+        let yaml = "rotation: [0, 0, 0, 2]\ntranslation: [0, 0, 0]";
+        let transform: RigidBodyTransform<PlaneNed, PlaneFrd> = serde_yaml::from_str(yaml).unwrap();
+        let point = coordinate!(n = m(1.), e = m(2.), d = m(3.); in PlaneNed);
+        assert_relative_eq!(
+            transform.transform(point),
+            coordinate!(f = m(1.), r = m(2.), d = m(3.); in PlaneFrd)
+        );
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn deserialize_rejects_a_zero_quaternion() {
+        assert!(serde_yaml::from_str::<Rotation<PlaneNed, PlaneFrd>>("[0, 0, 0, 0]").is_err());
+        let yaml = "rotation: [0, 0, 0, 0]\ntranslation: [0, 0, 0]";
+        assert!(serde_yaml::from_str::<RigidBodyTransform<PlaneNed, PlaneFrd>>(yaml).is_err());
+    }
+
+    fn rotation_vector(v: [f64; 3]) -> Rotation<PlaneNed, PlaneFrd> {
+        unsafe { Rotation::from_rotation_vector(v) }
+    }
+
+    #[test]
+    fn a_rotation_vector_round_trips() {
+        for v in [[0.1, -0.2, 0.3], [1e-18, 0., 0.], [0.; 3]] {
+            let back = Vector3::from(rotation_vector(v).to_rotation_vector());
+            assert_relative_eq!(back, Vector3::from(v), epsilon = 0., max_relative = 1e-15);
+        }
+    }
+
+    #[test]
+    fn a_rotation_vector_past_pi_is_the_shorter_way_round() {
+        let v = rotation_vector([1.5 * core::f64::consts::PI, 0., 0.]).to_rotation_vector();
+        assert_relative_eq!(v[0], -0.5 * core::f64::consts::PI);
+    }
+
+    #[test]
+    fn a_nan_rotation_has_a_nan_rotation_vector() {
+        let v = rotation_vector([f64::NAN, 0., 0.]).to_rotation_vector();
+        assert!(v.iter().all(|c| c.is_nan()), "{v:?}");
+    }
+
+    #[test]
+    fn a_rotation_vector_is_the_log_of_its_quaternion() {
+        let (s, c) = (0.25_f64.sin(), 0.25_f64.cos());
+        assert_relative_eq!(rotation_vector([0., 0., 0.5]), quaternion(c, 0., 0., s));
     }
 }
