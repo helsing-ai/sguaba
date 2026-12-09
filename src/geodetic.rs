@@ -82,7 +82,7 @@ const GEODETIC_ITER_LIMIT: usize = 20;
 /// Note that across longer time scales, WGS84 drifts, which you can read more about in the
 /// crate-level docs on temporal drift.
 #[derive(Debug, Clone, Copy, PartialEq)]
-#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "serde", derive(Serialize))]
 pub struct Wgs84 {
     // NOTE(jon): note that uom does not guarantee how these angles are normalized -- they might
     // be [-180,180) or [0,360), or something else altogether. we do not normalize them ourselves
@@ -91,6 +91,14 @@ pub struct Wgs84 {
     pub(crate) latitude: Angle,
     pub(crate) longitude: Angle,
     altitude: Length,
+}
+
+#[cfg(feature = "serde")]
+impl<'de> Deserialize<'de> for Wgs84 {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Self::build(Components::deserialize(deserializer)?)
+            .ok_or_else(|| serde::de::Error::custom("latitude is outside [-90°, 90°]"))
+    }
 }
 
 impl Wgs84 {
@@ -482,8 +490,7 @@ impl Coordinate<Ecef> {
         let s = FloatMath::sqrt(FloatMath::powi(i, 2) + n);
 
         // Step 4 & 5
-        let lambda =
-            f64::signum(y) * (FRAC_PI_2 - 2.0 * FloatMath::atan(x / (w + FloatMath::abs(y))));
+        let lambda = FloatMath::atan2(y, x);
         let (phi, h) = if t == 0.0 && n == 0.0 {
             // Step 5
             // The paper states that φ = ±2 arctan(...), so there are two solutions for φ. Reading
@@ -614,9 +621,10 @@ pub(crate) fn central_angle_by_inverse_haversine(
     let delta_lat = lat_b - lat_a;
     let delta_lon = lon_b - lon_a;
 
-    let inner = 1. - FloatMath::cos(delta_lat)
-        + FloatMath::cos(lat_a) * FloatMath::cos(lat_b) * (1. - FloatMath::cos(delta_lon));
-    Angle::new::<radian>(2. * FloatMath::asin(FloatMath::sqrt(inner / 2.)))
+    let haversine = |angle: f64| FloatMath::powi(FloatMath::sin(angle / 2.), 2);
+    let h =
+        haversine(delta_lat) + FloatMath::cos(lat_a) * FloatMath::cos(lat_b) * haversine(delta_lon);
+    Angle::new::<radian>(2. * FloatMath::asin(FloatMath::sqrt(h.clamp(0., 1.))))
 }
 
 #[cfg(any(test, feature = "approx"))]
@@ -665,6 +673,7 @@ impl RelativeEq for Wgs84 {
 
 /// Argument type for [`Wgs84::build`].
 #[derive(Debug, Default)]
+#[cfg_attr(feature = "serde", derive(Deserialize))]
 #[must_use]
 pub struct Components {
     /// The latitude angle of the proposed [`Wgs84`] coordinate.
@@ -1381,5 +1390,41 @@ mod tests {
             z = Length::new::<meter>(z),
         };
         let _ = coord.to_wgs84();
+    }
+
+    fn at(latitude: f64, longitude: f64) -> Wgs84 {
+        Wgs84::build(Components {
+            latitude: d(latitude),
+            longitude: d(longitude),
+            altitude: m(0.),
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn haversine_resolves_a_millimetre() {
+        let metres = (1e-8_f64).to_radians() * super::SEMI_MAJOR_AXIS;
+        let distance = at(0., 4.).haversine_distance_on_surface(&at(0., 4. + 1e-8));
+        assert_relative_eq!(distance.get::<meter>(), metres, max_relative = 1e-6);
+    }
+
+    #[test]
+    fn haversine_of_a_nan_longitude_is_nan() {
+        let distance = at(0., 0.).haversine_distance_on_surface(&at(0., f64::NAN));
+        assert!(distance.get::<meter>().is_nan());
+    }
+
+    #[test]
+    fn to_wgs84_extended_on_the_polar_axis() {
+        let pole = coordinate!(x = m(0.), y = m(0.), z = m(6_400_000.)).to_wgs84_extended();
+        assert!(!pole.longitude().get::<radian>().is_nan());
+        assert_relative_eq!(pole.latitude().get::<degree>(), 90.);
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn deserialize_rejects_a_latitude_out_of_range() {
+        let yaml = "latitude: 2.0\nlongitude: 0.0\naltitude: 0.0";
+        assert!(serde_yaml::from_str::<Wgs84>(yaml).is_err());
     }
 }
