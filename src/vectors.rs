@@ -178,7 +178,8 @@ use crate::{
 ///
 /// <div class="warning">
 ///
-/// Note that this type implements `Deserialize` despite having `unsafe` constructors -- this is
+/// Note that this type implements `Deserialize` even though its constructors assert a frame
+/// relationship -- this is
 /// because doing otherwise would be extremely unergonomic. However, when deserializing, the
 /// coordinate system of the deserialized value is _not_ checked, so this is a foot-gun to be
 /// mindful of.
@@ -719,9 +720,9 @@ where
     /// system!(struct PlaneNedFromCrate1 using NED);
     /// system!(struct PlaneNedFromCrate2 using NED);
     ///
-    /// // SAFETY: these are truly the same thing just defined in different places
-    /// unsafe impl EquivalentTo<PlaneNedFromCrate1> for PlaneNedFromCrate2 {}
-    /// unsafe impl EquivalentTo<PlaneNedFromCrate2> for PlaneNedFromCrate1 {}
+    /// // FRAME ASSERTION: these are truly the same thing just defined in different places
+    /// impl EquivalentTo<PlaneNedFromCrate1> for PlaneNedFromCrate2 {}
+    /// impl EquivalentTo<PlaneNedFromCrate2> for PlaneNedFromCrate1 {}
     ///
     /// let zero = Length::new::<meter>(0.);
     /// let unit = Length::new::<meter>(1.);
@@ -1160,22 +1161,6 @@ impl<In, Time: Integer> Div<f64> for Vector<In, Time> {
     }
 }
 
-impl<In, Time: Integer> Div<Length> for Vector<In, Time> {
-    type Output = Self;
-
-    fn div(self, rhs: Length) -> Self::Output {
-        self / rhs.get::<meter>()
-    }
-}
-
-impl<In, Time: Integer> Mul<Length> for Vector<In, Time> {
-    type Output = Self;
-
-    fn mul(self, rhs: Length) -> Self::Output {
-        self * rhs.get::<meter>()
-    }
-}
-
 impl<In, Time: Integer> PartialEq<Self> for Vector<In, Time> {
     fn eq(&self, other: &Self) -> bool {
         self.inner.eq(&other.inner)
@@ -1332,8 +1317,8 @@ mod tests {
 
     // Define equivalent coordinate systems for testing
     system!(struct TestFrd2 using FRD);
-    unsafe impl EquivalentTo<TestFrd> for TestFrd2 {}
-    unsafe impl EquivalentTo<TestFrd2> for TestFrd {}
+    impl EquivalentTo<TestFrd> for TestFrd2 {}
+    impl EquivalentTo<TestFrd2> for TestFrd {}
 
     // Helper functions for creating units
     fn m(meters: f64) -> Length {
@@ -1644,7 +1629,7 @@ mod tests {
             // it matches the original vector.
             let frd = vector!(f = v.magnitude(), r = m(0.), d = m(0.); in TestFrd);
             let pose = crate::engineering::Pose::new(Coordinate::origin(), orientation);
-            let pose = unsafe { pose.map_as_zero_in::<TestFrd>() };
+            let pose = pose.map_as_zero_in::<TestFrd>();
             let v2 = pose.inverse_transform(frd);
             assert_abs_diff_eq!(v, v2);
         }

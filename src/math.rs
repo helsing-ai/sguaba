@@ -23,7 +23,7 @@ use crate::geodetic::Wgs84;
 use crate::systems::EquivalentTo;
 use crate::vectors::{LengthBasedComponents, Vector};
 use crate::{
-    Bearing, CoordinateSystem, Isometry3, UnitQuaternion,
+    Bearing, CoordinateSystem, Isometry3, Quaternion, UnitQuaternion, Vector3,
     systems::{EnuLike, NedLike},
 };
 use core::convert::From;
@@ -58,7 +58,8 @@ use crate::{engineering, systems::FrdLike};
 ///
 /// <div class="warning">
 ///
-/// Note that this type implements `Deserialize` despite having `unsafe` constructors -- this is
+/// Note that this type implements `Deserialize` even though its constructors assert a frame
+/// relationship -- this is
 /// because doing otherwise would be extremely unergonomic. However, when deserializing, the
 /// coordinate system of the deserialized value is _not_ checked, so this is a foot-gun to be
 /// mindful of.
@@ -87,8 +88,8 @@ use crate::{engineering, systems::FrdLike};
 /// [rotation transform]: https://en.wikipedia.org/wiki/Rotation
 /// [unit quaternion]: https://en.wikipedia.org/wiki/Versor
 #[derive(Debug)]
-#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
-// don't require From/To: Serialize/Deserialize since we skip it anyway
+#[cfg_attr(feature = "serde", derive(Serialize))]
+// don't require From/To: Serialize since we skip it anyway
 #[cfg_attr(feature = "serde", serde(bound = ""))]
 // no need for the "inner": indirection
 #[cfg_attr(feature = "serde", serde(transparent))]
@@ -117,6 +118,34 @@ pub struct Rotation<From, To> {
     pub(crate) to: PhantomData<To>,
 }
 
+/// `q` scaled to unit length. A unit `q` keeps its bits. `None` for a zero or non-finite `q`.
+fn unit(q: Quaternion) -> Option<UnitQuaternion> {
+    let scale = q.coords.amax();
+    if scale == 0.0 || !q.coords.iter().all(|c| c.is_finite()) {
+        return None;
+    }
+    if (q.norm_squared() - 1.).abs() <= 1e-12 {
+        return Some(UnitQuaternion::new_unchecked(q));
+    }
+    Some(UnitQuaternion::new_normalize(q / scale))
+}
+
+#[cfg(feature = "serde")]
+fn deserialized<E: serde::de::Error>(q: Quaternion) -> Result<UnitQuaternion, E> {
+    unit(q).ok_or_else(|| E::custom("the quaternion is zero or not finite"))
+}
+
+#[cfg(feature = "serde")]
+impl<'de, From, To> Deserialize<'de> for Rotation<From, To> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Ok(Self {
+            inner: deserialized(Quaternion::deserialize(deserializer)?)?,
+            from: PhantomData,
+            to: PhantomData,
+        })
+    }
+}
+
 // manual impls of Clone and Copy to avoid requiring In: Copy + Clone
 impl<From, To> Clone for Rotation<From, To> {
     fn clone(&self) -> Self {
@@ -127,7 +156,8 @@ impl<From, To> Copy for Rotation<From, To> {}
 
 impl<From, To> PartialEq<Self> for Rotation<From, To> {
     fn eq(&self, other: &Self) -> bool {
-        self.inner.eq(&other.inner)
+        // `q` and `-q` are one rotation.
+        self.inner.coords == other.inner.coords || self.inner.coords == -other.inner.coords
     }
 }
 
@@ -149,7 +179,7 @@ where
     /// See also
     /// <https://en.wikipedia.org/wiki/Local_tangent_plane_coordinates#Local_north,_east,_down_(NED)_coordinates>.
     ///
-    /// # Safety
+    /// # Frame assertion
     ///
     /// This function only produces a valid transform from [`Ecef`] to the NED-like `To` if
     /// [`Coordinate::<To>::origin()`](Coordinate::origin) lies at the provided lat/lon. If that is
@@ -160,7 +190,7 @@ where
     /// Furthermore, this function only applies rotation and _not_ translation, and is therefore
     /// not appropriate for turning [`Ecef`] into `To` on its own. See
     /// [`RigidBodyTransform::ecef_to_ned_at`].
-    unsafe fn ecef_to_ned_at(latitude: impl Into<Angle>, longitude: impl Into<Angle>) -> Self {
+    fn ecef_to_ned_at(latitude: impl Into<Angle>, longitude: impl Into<Angle>) -> Self {
         let phi = latitude.into().get::<radian>();
         let lambda = longitude.into().get::<radian>();
 
@@ -206,7 +236,7 @@ where
     /// See also
     /// <https://en.wikipedia.org/wiki/Local_tangent_plane_coordinates#Local_east,_north,_up_(ENU)_coordinates>.
     ///
-    /// # Safety
+    /// # Frame assertion
     ///
     /// This function only produces a valid transform from [`Ecef`] to the ENU-like `To` if
     /// [`Coordinate::<To>::origin()`](Coordinate::origin) lies at the provided lat/lon. If that is
@@ -217,7 +247,7 @@ where
     /// Furthermore, this function only applies rotation and _not_ translation, and is therefore
     /// not appropriate for turning [`Ecef`] into `To` on its own. See
     /// [`RigidBodyTransform::ecef_to_enu_at`].
-    unsafe fn ecef_to_enu_at(latitude: impl Into<Angle>, longitude: impl Into<Angle>) -> Self {
+    fn ecef_to_enu_at(latitude: impl Into<Angle>, longitude: impl Into<Angle>) -> Self {
         let phi = latitude.into().get::<radian>();
         let lambda = longitude.into().get::<radian>();
 
@@ -272,13 +302,13 @@ where
     /// Converts a rotation from an [`EnuLike`] coordinate system into the equivalent rotation in the
     /// [`NedLike`] coordinate system that shares the same origin.
     ///
-    /// # Safety
+    /// # Frame assertion
     ///
     /// This function only provides a valid rotation if the [`EnuLike`] and [`NedLike`] coordinate
     /// systems share the same origin. If this is not the case, the resulting rotation will lead to
     /// incorrect transformations.
     #[must_use]
-    pub unsafe fn into_ned_equivalent<NedTo>(self) -> Rotation<From, NedTo>
+    pub fn into_ned_equivalent<NedTo>(self) -> Rotation<From, NedTo>
     where
         NedTo: CoordinateSystem<Convention = NedLike>,
     {
@@ -298,13 +328,13 @@ where
     /// Converts a rotation from a [`NedLike`] coordinate system into the equivalent rotation in the
     /// [`EnuLike`] coordinate system that shares the same origin.
     ///
-    /// # Safety
+    /// # Frame assertion
     ///
     /// This function only provides a valid rotation if the [`NedLike`] and [`EnuLike`] coordinate
     /// systems share the same origin. If this is not the case, the resulting rotation will lead to
     /// incorrect transformations.
     #[must_use]
-    pub unsafe fn into_enu_equivalent<EnuTo>(self) -> Rotation<From, EnuTo>
+    pub fn into_enu_equivalent<EnuTo>(self) -> Rotation<From, EnuTo>
     where
         EnuTo: CoordinateSystem<Convention = EnuLike>,
     {
@@ -318,6 +348,53 @@ where
 }
 
 impl<From, To> Rotation<From, To> {
+    /// Constructs a rotation from a rotation vector: an axis scaled by an angle in radians.
+    ///
+    /// `from_rotation_vector(v)` is [`Rotation::from_quaternion`] of `exp(v)`, and
+    /// [`Rotation::to_rotation_vector`] is its inverse.
+    ///
+    /// # Frame assertion
+    ///
+    /// The rotation vector must rotate from `From` to `To`, as for [`Rotation::from_quaternion`].
+    #[must_use]
+    pub fn from_rotation_vector(axis_angle: [f64; 3]) -> Self {
+        // `sin(θ/2)/θ` keeps an angle that `from_scaled_axis` would round to zero.
+        let v = Vector3::from(axis_angle);
+        let theta = v.norm();
+        let (w, scale) = match theta {
+            0. => (1., 0.),
+            _ => (
+                FloatMath::cos(theta / 2.),
+                FloatMath::sin(theta / 2.) / theta,
+            ),
+        };
+        Self {
+            inner: UnitQuaternion::new_normalize(Quaternion::from_parts(w, v * scale)).inverse(),
+            from: PhantomData,
+            to: PhantomData,
+        }
+    }
+
+    /// The rotation vector of [`Rotation::from_rotation_vector`], with an angle in `[0, π]`.
+    #[must_use]
+    pub fn to_rotation_vector(&self) -> [f64; 3] {
+        // `scaled_axis` is zero for a quaternion with no axis, which a NaN one has.
+        if self.inner.coords.iter().any(|c| c.is_nan()) {
+            return [f64::NAN; 3];
+        }
+        self.inner.inverse().scaled_axis().into()
+    }
+
+    /// The same rotation with a quaternion of unit length. Rounding moves a quaternion off unit
+    /// length over many compositions.
+    #[must_use]
+    pub fn renormalized(&self) -> Self {
+        Self {
+            inner: UnitQuaternion::new_normalize(self.inner.into_inner()),
+            ..*self
+        }
+    }
+
     /// Constructs a rotation between two [`CoordinateSystem`]s using ([intrinsic]) yaw, pitch, and
     /// roll [Tait-Bryan angles][tb].
     ///
@@ -359,7 +436,7 @@ impl<From, To> Rotation<From, To> {
     /// [enu]: https://en.wikipedia.org/wiki/Axes_conventions#World_reference_frames_for_attitude_description
     /// [rhrot]: https://en.wikipedia.org/wiki/Right-hand_rule#Rotations
     ///
-    /// # Safety
+    /// # Frame assertion
     ///
     /// Calling this method asserts that the provided rotational angles represent a correct way to
     /// transform any input from `From` to `To` (and crucially, that no translation is needed). If
@@ -370,7 +447,7 @@ impl<From, To> Rotation<From, To> {
     #[doc(alias = "from_cardan_angles")]
     #[doc(alias = "from_ypr")]
     #[deprecated = "Prefer `tait_bryan_builder` to avoid argument-order confusion"]
-    pub unsafe fn from_tait_bryan_angles(
+    pub fn from_tait_bryan_angles(
         yaw: impl Into<Angle>,
         pitch: impl Into<Angle>,
         roll: impl Into<Angle>,
@@ -408,7 +485,7 @@ impl<From, To> Rotation<From, To> {
     /// Asserts that the rotational transform from `From` to `To` is one that returns the original
     /// point or vector when applied.
     ///
-    /// # Safety
+    /// # Frame assertion
     ///
     /// Like [`RigidBodyTransform::identity`], this allows you to claim that the "correct"
     /// rotational transform between the coordinate systems `From` and `To` is the identity
@@ -416,7 +493,7 @@ impl<From, To> Rotation<From, To> {
     /// this allows moving values between different coordinate system types without adjusting the
     /// values correctly, leading to a defeat of their type safety.
     #[must_use]
-    pub unsafe fn identity() -> Self {
+    pub fn identity() -> Self {
         Self {
             inner: UnitQuaternion::identity(),
             from: PhantomData::<From>,
@@ -450,32 +527,30 @@ impl<From, To> Rotation<From, To> {
     /// system!(struct PlaneNedFromCrate1 using NED);
     /// system!(struct PlaneNedFromCrate2 using NED);
     ///
-    /// // SAFETY
+    /// // FRAME ASSERTION
     /// // we're claiming, without any factual basis for doing so,
     /// // that this _is_ the plane's orientation.
-    /// let rotation_into_1 = unsafe {
-    ///     Rotation::<PlaneFrd, PlaneNedFromCrate1>::from_tait_bryan_angles(
-    ///       Angle::new::<degree>(30.),
-    ///       Angle::new::<degree>(45.),
-    ///       Angle::new::<degree>(90.),
-    ///     )
-    /// };
+    /// let rotation_into_1 = Rotation::<PlaneFrd, PlaneNedFromCrate1>::from_tait_bryan_angles(
+    ///   Angle::new::<degree>(30.),
+    ///   Angle::new::<degree>(45.),
+    ///   Angle::new::<degree>(90.),
+    /// );
     ///
     /// let (yaw, pitch, roll) = rotation_into_1.to_tait_bryan_angles();
     /// assert_relative_eq!(
-    ///     unsafe { Rotation::<PlaneFrd, PlaneNedFromCrate2>::from_tait_bryan_angles(yaw, pitch, roll) },
-    ///     unsafe { rotation_into_1.is_also_into::<PlaneNedFromCrate2>() }
+    ///     Rotation::<PlaneFrd, PlaneNedFromCrate2>::from_tait_bryan_angles(yaw, pitch, roll),
+    ///     rotation_into_1.is_also_into::<PlaneNedFromCrate2>()
     /// );
     /// ```
     ///
-    /// # Safety
+    /// # Frame assertion
     ///
     /// This asserts that the transform `From` to `To` is the same as the transform from `From` to
     /// `NewTo`. However, if that is _not_ the case, the resulting transform would allow violating
     /// type safety by moving, say, a coordinate into `NewTo` without correctly adjusting its
     /// values.
     #[must_use]
-    pub unsafe fn is_also_into<NewTo>(self) -> Rotation<From, NewTo> {
+    pub fn is_also_into<NewTo>(self) -> Rotation<From, NewTo> {
         Rotation {
             inner: self.inner,
             from: self.from,
@@ -509,32 +584,30 @@ impl<From, To> Rotation<From, To> {
     /// system!(struct PlaneNedFromCrate1 using NED);
     /// system!(struct PlaneNedFromCrate2 using NED);
     ///
-    /// // SAFETY
+    /// // FRAME ASSERTION
     /// // we're claiming, without any factual basis for doing so,
     /// // that this _is_ the plane's orientation.
-    /// let rotation_into_1 = unsafe {
-    ///     Rotation::<PlaneNedFromCrate1, PlaneFrd>::from_tait_bryan_angles(
-    ///       Angle::new::<degree>(30.),
-    ///       Angle::new::<degree>(45.),
-    ///       Angle::new::<degree>(90.),
-    ///     )
-    /// };
+    /// let rotation_into_1 = Rotation::<PlaneNedFromCrate1, PlaneFrd>::from_tait_bryan_angles(
+    ///   Angle::new::<degree>(30.),
+    ///   Angle::new::<degree>(45.),
+    ///   Angle::new::<degree>(90.),
+    /// );
     ///
     /// let (yaw, pitch, roll) = rotation_into_1.to_tait_bryan_angles();
     /// assert_relative_eq!(
-    ///     unsafe { Rotation::<PlaneNedFromCrate2, PlaneFrd>::from_tait_bryan_angles(yaw, pitch, roll) },
-    ///     unsafe { rotation_into_1.is_also_from::<PlaneNedFromCrate2>() }
+    ///     Rotation::<PlaneNedFromCrate2, PlaneFrd>::from_tait_bryan_angles(yaw, pitch, roll),
+    ///     rotation_into_1.is_also_from::<PlaneNedFromCrate2>()
     /// );
     /// ```
     ///
-    /// # Safety
+    /// # Frame assertion
     ///
     /// This asserts that the transform `From` to `To` is the same as the transform from `NewFrom`
     /// to `To`. However, if that is _not_ the case, the resulting transform would allow violating
     /// type safety by moving, say, a coordinate from `NewFrom` without correctly adjusting its
     /// values.
     #[must_use]
-    pub unsafe fn is_also_from<NewFrom>(self) -> Rotation<NewFrom, To> {
+    pub fn is_also_from<NewFrom>(self) -> Rotation<NewFrom, To> {
         Rotation {
             inner: self.inner,
             from: PhantomData::<NewFrom>,
@@ -604,10 +677,14 @@ impl<From, To> Rotation<From, To> {
     /// The value for `t` is not restricted to the range [0, 1].
     #[must_use]
     pub fn nlerp(&self, rhs: &Self, t: f64) -> Self {
+        // `q` and `-q` are one rotation, and the blend needs the one nearer `self`.
+        let rhs = match self.inner.coords.dot(&rhs.inner.coords) < 0. {
+            true => UnitQuaternion::new_unchecked(-rhs.inner.into_inner()),
+            false => rhs.inner,
+        };
         Self {
-            inner: self.inner.nlerp(&rhs.inner, t),
-            from: self.from,
-            to: self.to,
+            inner: self.inner.nlerp(&rhs, t),
+            ..*self
         }
     }
 
@@ -651,20 +728,16 @@ impl<From, To> Rotation<From, To> {
     /// system!(struct PlaneFrd using FRD);
     ///
     /// // construct from Tait-Bryan angles
-    /// let from_angles = unsafe {
-    ///     Rotation::<PlaneNed, PlaneFrd>::tait_bryan_builder()
-    ///         .yaw(Angle::new::<degree>(90.0))
-    ///         .pitch(Angle::new::<degree>(45.0))
-    ///         .roll(Angle::new::<degree>(5.0))
-    ///         .build()
-    /// };
+    /// let from_angles = Rotation::<PlaneNed, PlaneFrd>::tait_bryan_builder()
+    ///     .yaw(Angle::new::<degree>(90.0))
+    ///     .pitch(Angle::new::<degree>(45.0))
+    ///     .roll(Angle::new::<degree>(5.0))
+    ///     .build();
     ///
     /// // extract quaternion and reconstruct
     /// let (w, i, j, k) = from_angles.to_quaternion();
-    /// // SAFETY: We know that this quaternion is valid, as we got it from the rotation above.
-    /// let from_quat = unsafe {
-    ///     Rotation::<PlaneNed, PlaneFrd>::from_quaternion(w, i, j, k)
-    /// };
+    /// // FRAME ASSERTION: We know that this quaternion is valid, as we got it from the rotation above.
+    /// let from_quat = Rotation::<PlaneNed, PlaneFrd>::from_quaternion(w, i, j, k);
     ///
     /// assert_relative_eq!(from_angles, from_quat);
     /// ```
@@ -683,21 +756,35 @@ impl<From, To> Rotation<From, To> {
     ///    Non-unit quaternions (which don't represent rotations or orientations) are normalized
     ///    internally and may change their meaning.
     ///
+    /// A non-finite quaternion gives a NaN rotation. [`Rotation::try_from_quaternion`] returns
+    /// `None` instead.
+    ///
     /// [versor]: https://en.wikipedia.org/wiki/Versor
     #[doc(alias = "from_versor")]
     #[must_use]
-    pub unsafe fn from_quaternion(w: f64, i: f64, j: f64, k: f64) -> Self {
-        debug_assert_ne!(
-            [w, i, j, k],
-            [0.0, 0.0, 0.0, 0.0],
-            "Quaternion must be non-zero"
-        );
-        let from_to = UnitQuaternion::new_normalize(nalgebra::Quaternion::new(w, i, j, k));
+    pub fn from_quaternion(w: f64, i: f64, j: f64, k: f64) -> Self {
+        debug_assert_ne!([w, i, j, k], [0.; 4], "Quaternion must be non-zero");
+        let nan = UnitQuaternion::new_unchecked(Quaternion::from([f64::NAN; 4]));
         Self {
-            inner: from_to.inverse(),
-            from: PhantomData::<From>,
-            to: PhantomData::<To>,
+            inner: unit(Quaternion::new(w, i, j, k)).map_or(nan, |q| q.inverse()),
+            from: PhantomData,
+            to: PhantomData,
         }
+    }
+
+    /// [`Rotation::from_quaternion`], or `None` for a zero or non-finite quaternion.
+    ///
+    /// # Frame assertion
+    ///
+    /// The quaternion must rotate from `From` to `To`, as for [`Rotation::from_quaternion`].
+    #[doc(alias = "try_from_versor")]
+    #[must_use]
+    pub fn try_from_quaternion(w: f64, i: f64, j: f64, k: f64) -> Option<Self> {
+        Some(Self {
+            inner: unit(Quaternion::new(w, i, j, k))?.inverse(),
+            from: PhantomData,
+            to: PhantomData,
+        })
     }
 
     /// Returns the components of the [unit quaternion] that rotates from `From` to `To` as
@@ -717,27 +804,6 @@ impl<From, To> Rotation<From, To> {
         (q.w, q.i, q.j, q.k)
     }
 
-    /// Returns the [Euler angles] describing this rotation.
-    ///
-    /// The use of this method is discouraged as Eulers angles are both hard to work with and do
-    /// not have a single, canonical definition across domains (eg, [in aerospace]).
-    ///
-    /// The angles returned are, perhaps counter-intuitively but in alignment with
-    /// [`Rotation::from_tait_bryan_angles`], the rotations that must be performed to go
-    /// from `To` _into_ `From`.
-    ///
-    /// [Euler angles]: https://en.wikipedia.org/wiki/Euler_angles
-    /// [in aerospace]: https://en.wikipedia.org/wiki/Aircraft_principal_axes
-    #[must_use]
-    pub fn euler_angles(&self) -> (Angle, Angle, Angle) {
-        let (roll, pitch, yaw) = self.inner.euler_angles();
-        (
-            Angle::new::<radian>(yaw),
-            Angle::new::<radian>(pitch),
-            Angle::new::<radian>(roll),
-        )
-    }
-
     /// Provides a type-safe builder for constructing a rotation from Tait-Bryan angles.
     ///
     /// This builder enforces the correct intrinsic order (yaw → pitch → roll) at compile time
@@ -752,13 +818,11 @@ impl<From, To> Rotation<From, To> {
     /// system!(struct PlaneNed using NED);
     /// system!(struct PlaneFrd using FRD);
     ///
-    /// let rotation = unsafe {
-    ///     Rotation::<PlaneNed, PlaneFrd>::tait_bryan_builder()
-    ///         .yaw(Angle::new::<degree>(90.0))
-    ///         .pitch(Angle::new::<degree>(45.0))
-    ///         .roll(Angle::new::<degree>(5.0))
-    ///         .build()
-    /// };
+    /// let rotation = Rotation::<PlaneNed, PlaneFrd>::tait_bryan_builder()
+    ///     .yaw(Angle::new::<degree>(90.0))
+    ///     .pitch(Angle::new::<degree>(45.0))
+    ///     .roll(Angle::new::<degree>(5.0))
+    ///     .build();
     /// ```
     ///
     /// The following examples should fail to compile because the angles are not provided
@@ -770,13 +834,11 @@ impl<From, To> Rotation<From, To> {
     /// # system!(struct PlaneNed using NED);
     /// # system!(struct PlaneFrd using FRD);
     /// // Cannot call pitch before yaw - pitch() method doesn't exist on NeedsYaw state
-    /// let rotation = unsafe {
-    ///     Rotation::<PlaneNed, PlaneFrd>::tait_bryan_builder()
-    ///         .pitch(Angle::new::<degree>(45.0))
-    ///         .yaw(Angle::new::<degree>(90.0))
-    ///         .roll(Angle::new::<degree>(5.0))
-    ///         .build()
-    /// };
+    /// let rotation = Rotation::<PlaneNed, PlaneFrd>::tait_bryan_builder()
+    ///     .pitch(Angle::new::<degree>(45.0))
+    ///     .yaw(Angle::new::<degree>(90.0))
+    ///     .roll(Angle::new::<degree>(5.0))
+    ///     .build();
     /// ```
     ///
     /// ```compile_fail
@@ -785,11 +847,9 @@ impl<From, To> Rotation<From, To> {
     /// # system!(struct PlaneNed using NED);
     /// # system!(struct PlaneFrd using FRD);
     /// // Cannot call build before setting all angles - build() method doesn't exist on NeedsPitch state
-    /// let rotation = unsafe {
-    ///     Rotation::<PlaneNed, PlaneFrd>::tait_bryan_builder()
-    ///         .yaw(Angle::new::<degree>(90.0))
-    ///         .build()
-    /// };
+    /// let rotation = Rotation::<PlaneNed, PlaneFrd>::tait_bryan_builder()
+    ///     .yaw(Angle::new::<degree>(90.0))
+    ///     .build();
     /// ```
     ///
     /// ```compile_fail
@@ -798,20 +858,18 @@ impl<From, To> Rotation<From, To> {
     /// # system!(struct PlaneNed using NED);
     /// # system!(struct PlaneFrd using FRD);
     /// // Cannot call roll before pitch - roll() method doesn't exist on NeedsPitch state
-    /// let rotation = unsafe {
-    ///     Rotation::<PlaneNed, PlaneFrd>::tait_bryan_builder()
-    ///         .yaw(Angle::new::<degree>(90.0))
-    ///         .roll(Angle::new::<degree>(5.0))
-    ///         .pitch(Angle::new::<degree>(45.0))
-    ///         .build()
-    /// };
+    /// let rotation = Rotation::<PlaneNed, PlaneFrd>::tait_bryan_builder()
+    ///     .yaw(Angle::new::<degree>(90.0))
+    ///     .roll(Angle::new::<degree>(5.0))
+    ///     .pitch(Angle::new::<degree>(45.0))
+    ///     .build();
     /// ```
     ///
-    /// # Safety
+    /// # Frame assertion
     ///
-    /// The builder's `build()` method is `unsafe` for the same reasons as
-    /// [`from_tait_bryan_angles`](Self::from_tait_bryan_angles): you are asserting
-    /// a relationship between coordinate systems `From` and `To`.
+    /// The builder's `build()` method asserts a relationship between coordinate
+    /// systems `From` and `To`, as
+    /// [`from_tait_bryan_angles`](Self::from_tait_bryan_angles) does.
     pub fn tait_bryan_builder()
     -> tait_bryan_builder::TaitBryanBuilder<tait_bryan_builder::NeedsYaw, Rotation<From, To>> {
         tait_bryan_builder::TaitBryanBuilder::new()
@@ -862,7 +920,8 @@ impl<From, To> AbsDiffEq<Self> for Rotation<From, To> {
     }
 
     fn abs_diff_eq(&self, other: &Self, epsilon: Self::Epsilon) -> bool {
-        self.inner.abs_diff_eq(&other.inner, epsilon)
+        let (q, r) = (self.inner.into_inner(), other.inner.into_inner());
+        q.abs_diff_eq(&r, epsilon) || q.abs_diff_eq(&-r, epsilon)
     }
 }
 
@@ -878,7 +937,8 @@ impl<From, To> RelativeEq for Rotation<From, To> {
         epsilon: Self::Epsilon,
         max_relative: Self::Epsilon,
     ) -> bool {
-        self.inner.relative_eq(&other.inner, epsilon, max_relative)
+        let (q, r) = (self.inner.into_inner(), other.inner.into_inner());
+        q.relative_eq(&r, epsilon, max_relative) || q.relative_eq(&-r, epsilon, max_relative)
     }
 }
 
@@ -965,7 +1025,8 @@ where
 ///
 /// <div class="warning">
 ///
-/// Note that this type implements `Deserialize` despite having `unsafe` constructors -- this is
+/// Note that this type implements `Deserialize` even though its constructors assert a frame
+/// relationship -- this is
 /// because doing otherwise would be extremely unergonomic. However, when deserializing, the
 /// coordinate system of the deserialized value is _not_ checked, so this is a foot-gun to be
 /// mindful of.
@@ -990,8 +1051,8 @@ where
 ///
 /// [isometry]: https://en.wikipedia.org/wiki/Rigid_transformation
 #[derive(Debug)]
-#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
-// don't require From/To: Serialize/Deserialize since we skip it anyway
+#[cfg_attr(feature = "serde", derive(Serialize))]
+// don't require From/To: Serialize since we skip it anyway
 #[cfg_attr(feature = "serde", serde(bound = ""))]
 // no need for the "inner": indirection
 #[cfg_attr(feature = "serde", serde(transparent))]
@@ -1004,6 +1065,19 @@ pub struct RigidBodyTransform<From, To> {
     pub(crate) from: PhantomData<From>,
     #[cfg_attr(feature = "serde", serde(skip))]
     pub(crate) to: PhantomData<To>,
+}
+
+#[cfg(feature = "serde")]
+impl<'de, From, To> Deserialize<'de> for RigidBodyTransform<From, To> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let mut inner = Isometry3::deserialize(deserializer)?;
+        inner.rotation = deserialized(inner.rotation.into_inner())?;
+        Ok(Self {
+            inner,
+            from: PhantomData,
+            to: PhantomData,
+        })
+    }
 }
 
 // manual impls of Clone and Copy to avoid requiring In: Copy + Clone
@@ -1029,7 +1103,7 @@ where
     /// See also
     /// <https://en.wikipedia.org/wiki/Local_tangent_plane_coordinates#Local_north,_east,_down_(NED)_coordinates>.
     ///
-    /// # Safety
+    /// # Frame assertion
     ///
     /// This function only produces a valid transform from [`Ecef`] to the NED-like `To` if
     /// [`Coordinate::<To>::origin()`](Coordinate::origin) lies at the provided lat/lon. If that is
@@ -1037,15 +1111,15 @@ where
     /// without the appropriate transformation of the components of the input, leading to outputs
     /// that are typed to be in `To` but are in fact not.
     #[must_use]
-    pub unsafe fn ecef_to_ned_at(position: &Wgs84) -> Self {
+    pub fn ecef_to_ned_at(position: &Wgs84) -> Self {
         let ecef = Coordinate::<Ecef>::from_wgs84(position);
         let translation = Vector::from(ecef);
 
-        // SAFETY: same safety caveat as us + we will also apply the necessary translation.
-        let rotation = unsafe { Rotation::ecef_to_ned_at(position.latitude, position.longitude) };
+        // FRAME ASSERTION: same safety caveat as us + we will also apply the necessary translation.
+        let rotation = Rotation::ecef_to_ned_at(position.latitude, position.longitude);
 
-        // SAFETY: this is indeed a correct transform from ECEF to an NED at `position`.
-        unsafe { Self::new(translation, rotation) }
+        // FRAME ASSERTION: this is indeed a correct transform from ECEF to an NED at `position`.
+        Self::new(translation, rotation)
     }
 }
 
@@ -1061,7 +1135,7 @@ where
     /// See also
     /// <https://en.wikipedia.org/wiki/Local_tangent_plane_coordinates#Local_east,_north,_up_(ENU)_coordinates>.
     ///
-    /// # Safety
+    /// # Frame assertion
     ///
     /// This function only produces a valid transform from [`Ecef`] to the ENU-like `To` if
     /// [`Coordinate::<To>::origin()`](Coordinate::origin) lies at the provided position. If that is
@@ -1069,15 +1143,15 @@ where
     /// without the appropriate transformation of the components of the input, leading to outputs
     /// that are typed to be in `To` but are in fact not.
     #[must_use]
-    pub unsafe fn ecef_to_enu_at(position: &Wgs84) -> Self {
+    pub fn ecef_to_enu_at(position: &Wgs84) -> Self {
         let ecef = Coordinate::<Ecef>::from_wgs84(position);
         let translation = Vector::from(ecef);
 
-        // SAFETY: same safety caveat as us + we will also apply the necessary translation.
-        let rotation = unsafe { Rotation::ecef_to_enu_at(position.latitude, position.longitude) };
+        // FRAME ASSERTION: same safety caveat as us + we will also apply the necessary translation.
+        let rotation = Rotation::ecef_to_enu_at(position.latitude, position.longitude);
 
-        // SAFETY: this is indeed a correct transform from ECEF to an ENU at `position`.
-        unsafe { Self::new(translation, rotation) }
+        // FRAME ASSERTION: this is indeed a correct transform from ECEF to an ENU at `position`.
+        Self::new(translation, rotation)
     }
 }
 
@@ -1089,14 +1163,14 @@ impl<From, To> RigidBodyTransform<From, To> {
     /// this translation and rotation will be applied in the `transform` methods to go from `From`
     /// to `To`.
     ///
-    /// # Safety
+    /// # Frame assertion
     ///
-    /// This method is marked as `unsafe` for the same reason [`engineering::Pose::map_as_zero_in`]
-    /// is; if you construct a transform incorrectly, it allows moving between different
+    /// This asserts a frame relationship for the same reason [`engineering::Pose::map_as_zero_in`]
+    /// does; if you construct a transform incorrectly, it allows moving between different
     /// type-enforced coordinate systems without performing the correct conversions, leading to a
     /// defeat of type safety.
     #[must_use]
-    pub unsafe fn new(translation: Vector<From>, rotation: Rotation<From, To>) -> Self {
+    pub fn new(translation: Vector<From>, rotation: Rotation<From, To>) -> Self {
         Self {
             inner: Isometry3::from_parts(Translation3::from(translation.inner), rotation.inner),
             from: PhantomData::<From>,
@@ -1127,19 +1201,17 @@ impl<From, To> RigidBodyTransform<From, To> {
     ///     .altitude(Length::new::<meter>(0.))
     ///     .build();
     ///
-    /// // SAFETY: we're claiming that `location` is the location of `PlaneNed`'s origin.
-    /// let ecef_to_ned = unsafe { RigidBodyTransform::ecef_to_ned_at(&location) };
+    /// // FRAME ASSERTION: we're claiming that `location` is the location of `PlaneNed`'s origin.
+    /// let ecef_to_ned = RigidBodyTransform::ecef_to_ned_at(&location);
     ///
     /// // we can also construct a (rotation) transform from PlaneNed to PlaneFrd
     /// // assuming we know what direction the plane is facing.
-    /// // SAFETY: we're claiming that these angles are the orientation of the plane in NED.
-    /// let ned_to_frd = unsafe {
-    ///     Rotation::<PlaneNed, PlaneFrd>::from_tait_bryan_angles(
-    ///         Angle::new::<degree>(0.),
-    ///         Angle::new::<degree>(45.),
-    ///         Angle::new::<degree>(23.),
-    ///     )
-    /// };
+    /// // FRAME ASSERTION: we're claiming that these angles are the orientation of the plane in NED.
+    /// let ned_to_frd = Rotation::<PlaneNed, PlaneFrd>::from_tait_bryan_angles(
+    ///     Angle::new::<degree>(0.),
+    ///     Angle::new::<degree>(45.),
+    ///     Angle::new::<degree>(23.),
+    /// );
     ///
     /// // and we can chain the two to give us a single transform that goes
     /// // from ECEF to PlaneFrd in a single computation.
@@ -1155,15 +1227,15 @@ impl<From, To> RigidBodyTransform<From, To> {
     /// Asserts that the transform from `From` to `To` is one that returns the original point or
     /// vector when applied.
     ///
-    /// # Safety
+    /// # Frame assertion
     ///
     /// This allows you to claim that the "correct" transform between the coordinate systems `From`
     /// and `To` is the identity function. If this is _not_ the correct transform, then this allows
     /// moving values between different coordinate system types without adjusting the values
     /// correctly, leading to a defeat of their type safety.
     #[must_use]
-    pub unsafe fn identity() -> Self {
-        unsafe { Self::new(Vector::zero(), Rotation::identity()) }
+    pub fn identity() -> Self {
+        Self::new(Vector::zero(), Rotation::identity())
     }
 
     /// Casts the coordinate system type parameter `From` of the transform to the equivalent
@@ -1228,9 +1300,9 @@ impl<From, To> RigidBodyTransform<From, To> {
     /// The value for `t` is not restricted to the range [0, 1].
     #[must_use]
     pub fn lerp(&self, rhs: &Self, t: f64) -> Self {
-        // SAFETY: if `self` and `rhs` are both correct transforms from `From` to `To`, lerping
+        // FRAME ASSERTION: if `self` and `rhs` are both correct transforms from `From` to `To`, lerping
         // between them should also be a valid transform.
-        unsafe {
+        {
             Self::new(
                 self.translation().lerp(&rhs.translation(), t),
                 self.rotation().nlerp(&rhs.rotation(), t),
@@ -1530,7 +1602,7 @@ impl<From, To> RelativeEq for RigidBodyTransform<From, To> {
 /// while providing named parameters to prevent argument order confusion.
 ///
 /// The builder uses type states to ensure angles are set in the correct order and can construct
-/// either a [`Rotation`] (with `unsafe`) or an [`engineering::Orientation`] (safe).
+/// either a [`Rotation`] (a frame assertion) or an [`engineering::Orientation`].
 pub mod tait_bryan_builder {
     use super::*;
     use crate::engineering::Orientation;
@@ -1682,17 +1754,17 @@ pub mod tait_bryan_builder {
     impl<From, To> TaitBryanBuilder<Complete, Rotation<From, To>> {
         /// Builds a [`Rotation`] from the provided Tait-Bryan angles.
         ///
-        /// # Safety
+        /// # Frame assertion
         ///
-        /// This is `unsafe` because you are asserting a relationship between the coordinate
+        /// You are asserting a relationship between the coordinate
         /// systems `From` and `To`. The constructed rotation will allow type-safe conversion
         /// between these coordinate systems, so this assertion must be correct.
         ///
         /// Specifically, you are asserting that applying the yaw, pitch, and roll rotations
         /// (in that intrinsic order) to the axes of coordinate system `From` will align them
         /// with the axes of coordinate system `To`.
-        pub unsafe fn build(self) -> Rotation<From, To> {
-            unsafe {
+        pub fn build(self) -> Rotation<From, To> {
+            {
                 #[allow(deprecated)]
                 Rotation::from_tait_bryan_angles(self.yaw, self.pitch, self.roll)
             }
@@ -1851,13 +1923,11 @@ mod tests {
         #[case] point_in_b: Point3,
     ) {
         let (yaw, pitch, roll) = ypr;
-        let frd_orientation = unsafe {
-            Rotation::<SensorFrd, EmitterFrd>::tait_bryan_builder()
-                .yaw(yaw)
-                .pitch(pitch)
-                .roll(roll)
-                .build()
-        };
+        let frd_orientation = Rotation::<SensorFrd, EmitterFrd>::tait_bryan_builder()
+            .yaw(yaw)
+            .pitch(pitch)
+            .roll(roll)
+            .build();
 
         // Sanity-check that to_tait_bryan_angles does what we expect, but only if we're already
         // giving normalized input (otherwise the unit quaternion will do it for us and the
@@ -1879,24 +1949,21 @@ mod tests {
         );
         assert_relative_eq!(frd_a_again, frd_a);
 
-        let (yaw_converted, pitch_converted, roll_converted) = frd_orientation.euler_angles();
-        let frd_orientation_converted = unsafe {
-            Rotation::<SensorFrd, EmitterFrd>::tait_bryan_builder()
-                .yaw(yaw_converted)
-                .pitch(pitch_converted)
-                .roll(roll_converted)
-                .build()
-        };
+        let (yaw_converted, pitch_converted, roll_converted) =
+            frd_orientation.to_tait_bryan_angles();
+        let frd_orientation_converted = Rotation::<SensorFrd, EmitterFrd>::tait_bryan_builder()
+            .yaw(yaw_converted)
+            .pitch(pitch_converted)
+            .roll(roll_converted)
+            .build();
         assert_relative_eq!(frd_orientation, frd_orientation_converted);
 
         // Orientation works between NED and FRD coordinates
-        let ned_orientation = unsafe {
-            Rotation::<Ned, Frd>::tait_bryan_builder()
-                .yaw(yaw)
-                .pitch(pitch)
-                .roll(roll)
-                .build()
-        };
+        let ned_orientation = Rotation::<Ned, Frd>::tait_bryan_builder()
+            .yaw(yaw)
+            .pitch(pitch)
+            .roll(roll)
+            .build();
 
         let ned = Coordinate::<Ned>::from_nalgebra_point(point_in_a);
         let frd = ned_orientation.transform(ned);
@@ -1907,12 +1974,10 @@ mod tests {
         // Use the point in b as translation. Could be arbitrary point instead.
         let translation = Vector3::new(1., 0., 0.);
         // NED pose does the same thing but adds a translation
-        let ned_pose = unsafe {
-            RigidBodyTransform::<Ned, Frd>::new(
-                Vector::from_nalgebra_vector(translation),
-                ned_orientation,
-            )
-        };
+        let ned_pose = RigidBodyTransform::<Ned, Frd>::new(
+            Vector::from_nalgebra_vector(translation),
+            ned_orientation,
+        );
 
         let frd_after_pose = ned_pose.transform(ned);
         assert_relative_eq!(
@@ -1926,13 +1991,11 @@ mod tests {
         // Check that orientation works between ENU and FRD coordinates. These work with the
         // same test cases because Rotation::<Ned, Frd> and Rotation::<Enu, Frd> build the
         // same quaternions.
-        let enu_orientation = unsafe {
-            Rotation::<Enu, Frd>::tait_bryan_builder()
-                .yaw(yaw)
-                .pitch(pitch)
-                .roll(roll)
-                .build()
-        };
+        let enu_orientation = Rotation::<Enu, Frd>::tait_bryan_builder()
+            .yaw(yaw)
+            .pitch(pitch)
+            .roll(roll)
+            .build();
 
         let enu = Coordinate::<Enu>::from_nalgebra_point(point_in_a);
         let frd = enu_orientation.transform(enu);
@@ -1943,12 +2006,10 @@ mod tests {
         // Use the point in b as translation. Could be arbitrary point instead.
         let translation = Vector3::new(1., 0., 0.);
         // ENU pose does the same thing but adds a translation
-        let enu_pose = unsafe {
-            RigidBodyTransform::<Enu, Frd>::new(
-                Vector::from_nalgebra_vector(translation),
-                enu_orientation,
-            )
-        };
+        let enu_pose = RigidBodyTransform::<Enu, Frd>::new(
+            Vector::from_nalgebra_vector(translation),
+            enu_orientation,
+        );
 
         let frd_after_pose = enu_pose.transform(enu);
         assert_relative_eq!(
@@ -1963,16 +2024,14 @@ mod tests {
     #[test]
     fn orientation_multiplication_works() {
         // Transforms a NED to an FRD coordinate of an object with this yaw, pitch, roll.
-        let ned_to_frd = unsafe {
-            Rotation::<PlaneNed, PlaneFrd>::tait_bryan_builder()
-                .yaw(d(90.))
-                .pitch(d(90.))
-                .roll(d(0.))
-                .build()
-        };
+        let ned_to_frd = Rotation::<PlaneNed, PlaneFrd>::tait_bryan_builder()
+            .yaw(d(90.))
+            .pitch(d(90.))
+            .roll(d(0.))
+            .build();
 
         // Transforms a ECEF coordinate to a NED coordinate for a NED at a particular latitude and longitude.
-        let ecef_to_ned = unsafe { Rotation::<Ecef, PlaneNed>::ecef_to_ned_at(d(52.), d(-3.)) };
+        let ecef_to_ned = Rotation::<Ecef, PlaneNed>::ecef_to_ned_at(d(52.), d(-3.));
 
         // Chains both transformations to transform a ECEF coordinate to a Frd Coordinate via NED.
         let ecef_to_frd = ecef_to_ned * ned_to_frd;
@@ -2023,16 +2082,13 @@ mod tests {
         // Now test if we can go to another FRD
 
         // Pose of a second frd in another ned
-        let ned_to_frd_2 = unsafe {
-            Rotation::<PlaneBNed, SensorFrd>::tait_bryan_builder()
-                .yaw(d(-45.))
-                .pitch(d(0.))
-                .roll(d(0.))
-                .build()
-        };
+        let ned_to_frd_2 = Rotation::<PlaneBNed, SensorFrd>::tait_bryan_builder()
+            .yaw(d(-45.))
+            .pitch(d(0.))
+            .roll(d(0.))
+            .build();
         // NED of the other FRDs object
-        let ecef_to_ned_2 =
-            unsafe { Rotation::<Ecef, PlaneBNed>::ecef_to_ned_at(d(54.), d(-3.67)) };
+        let ecef_to_ned_2 = Rotation::<Ecef, PlaneBNed>::ecef_to_ned_at(d(54.), d(-3.67));
 
         let ecef_to_frd_2 = ecef_to_ned_2 * ned_to_frd_2;
 
@@ -2076,7 +2132,7 @@ mod tests {
     ) {
         // This test uses nav_types to check if the computations match.
 
-        let ecef_to_ned = unsafe { Rotation::<Ecef, PlaneNed>::ecef_to_ned_at(lat, long) };
+        let ecef_to_ned = Rotation::<Ecef, PlaneNed>::ecef_to_ned_at(lat, long);
 
         let location = nav_types::WGS84::from_degrees_and_meters(
             lat.get::<degree>(),
@@ -2136,16 +2192,14 @@ mod tests {
 
         // Construct this as pose instead of just orientation.
         // This time the translation should be in there as well, so we can compare directly to nav_types output.
-        let pose = unsafe {
-            RigidBodyTransform::<Ecef, PlaneNed>::ecef_to_ned_at(
-                &Wgs84::builder()
-                    .latitude(lat)
-                    .expect("latitude is in-range")
-                    .longitude(long)
-                    .altitude(alt)
-                    .build(),
-            )
-        };
+        let pose = RigidBodyTransform::<Ecef, PlaneNed>::ecef_to_ned_at(
+            &Wgs84::builder()
+                .latitude(lat)
+                .expect("latitude is in-range")
+                .longitude(long)
+                .altitude(alt)
+                .build(),
+        );
 
         let result_ned_north_in_ecef = pose.inverse_transform(point_on_north);
         assert_relative_eq!(result_ned_north_in_ecef, ned_north_in_ecef);
@@ -2209,8 +2263,8 @@ mod tests {
                 in Ecef
             );
 
-            let ecef_to_ned = unsafe { Rotation::<Ecef, PlaneNed>::ecef_to_ned_at(lat, long) };
-            let ecef_to_enu = unsafe { Rotation::<Ecef, PlaneEnu>::ecef_to_enu_at(lat, long) };
+            let ecef_to_ned = Rotation::<Ecef, PlaneNed>::ecef_to_ned_at(lat, long);
+            let ecef_to_enu = Rotation::<Ecef, PlaneEnu>::ecef_to_enu_at(lat, long);
 
             let axes = [
                 (
@@ -2258,16 +2312,14 @@ mod tests {
 
     #[test]
     fn pose_serde() {
-        let pose = unsafe {
-            RigidBodyTransform::new(
-                vector!(n = m(50.), e = m(45.), d = m(10.)),
-                Rotation::<PlaneNed, PlaneFrd>::tait_bryan_builder()
-                    .yaw(d(15.))
-                    .pitch(d(0.))
-                    .roll(d(1.))
-                    .build(),
-            )
-        };
+        let pose = RigidBodyTransform::new(
+            vector!(n = m(50.), e = m(45.), d = m(10.)),
+            Rotation::<PlaneNed, PlaneFrd>::tait_bryan_builder()
+                .yaw(d(15.))
+                .pitch(d(0.))
+                .roll(d(1.))
+                .build(),
+        );
 
         let ser = serde_yaml::to_string(&pose).unwrap();
 
@@ -2278,13 +2330,11 @@ mod tests {
     #[test]
     fn bearing_rotation() {
         // assume forward is currently pointing east
-        let ned_to_frd = unsafe {
-            Rotation::<Ned, Frd>::tait_bryan_builder()
-                .yaw(d(90.))
-                .pitch(d(0.))
-                .roll(d(0.))
-                .build()
-        };
+        let ned_to_frd = Rotation::<Ned, Frd>::tait_bryan_builder()
+            .yaw(d(90.))
+            .pitch(d(0.))
+            .roll(d(0.))
+            .build();
 
         // a bearing pointing East should have an azimuth of 0° to forward
         // and since the plane has no pitch relative to horizon, elevation shouldn't change
@@ -2350,13 +2400,11 @@ mod tests {
 
         // if the plane is pitched, elevation _does_ change
         // (we'll keep yaw 0° for now)
-        let ned_to_frd = unsafe {
-            Rotation::<Ned, Frd>::tait_bryan_builder()
-                .yaw(d(0.))
-                .pitch(d(45.))
-                .roll(d(0.))
-                .build()
-        };
+        let ned_to_frd = Rotation::<Ned, Frd>::tait_bryan_builder()
+            .yaw(d(0.))
+            .pitch(d(45.))
+            .roll(d(0.))
+            .build();
 
         // along the horizon should be seen as -45° compared to FR-plane
         assert_relative_eq!(
@@ -2422,13 +2470,11 @@ mod tests {
         // relative to NED. one that's "easy" for humans to think about is if the yaw is 180, since
         // it just "flips" the azimuth and predictably changes the elevation, so that's what we'll
         // use in these tests. we'll continue with no roll.
-        let ned_to_frd = unsafe {
-            Rotation::<Ned, Frd>::tait_bryan_builder()
-                .yaw(d(180.)) // pointed South
-                .pitch(d(45.)) // FRD "up" 0 is NED "up" 45
-                .roll(d(0.))
-                .build()
-        };
+        let ned_to_frd = Rotation::<Ned, Frd>::tait_bryan_builder()
+            .yaw(d(180.)) // pointed South
+            .pitch(d(45.)) // FRD "up" 0 is NED "up" 45
+            .roll(d(0.))
+            .build();
 
         // sanity-check: directly in front should match orientation of plane
         assert_relative_eq!(
@@ -2550,13 +2596,11 @@ mod tests {
         // now the same with roll
         // this too makes computing what's expected tricky for the human brain. so, we pick a roll
         // of 180° which essentially just flips elevation _and_ azimuth in this configuration.
-        let ned_to_frd = unsafe {
-            Rotation::<Ned, Frd>::tait_bryan_builder()
-                .yaw(d(180.)) // pointed South
-                .pitch(d(45.)) // FRD "up" 0 is NED "up" 45
-                .roll(d(180.)) // upside-down
-                .build()
-        };
+        let ned_to_frd = Rotation::<Ned, Frd>::tait_bryan_builder()
+            .yaw(d(180.)) // pointed South
+            .pitch(d(45.)) // FRD "up" 0 is NED "up" 45
+            .roll(d(180.)) // upside-down
+            .build();
 
         // directly in front should still match orientation of plane
         assert_relative_eq!(
@@ -2686,7 +2730,7 @@ mod tests {
     ) {
         // This test uses nav_types to check if the computations match.
 
-        let ecef_to_enu = unsafe { Rotation::<Ecef, PlaneEnu>::ecef_to_enu_at(lat, long) };
+        let ecef_to_enu = Rotation::<Ecef, PlaneEnu>::ecef_to_enu_at(lat, long);
 
         let location = nav_types::WGS84::from_degrees_and_meters(
             lat.get::<degree>(),
@@ -2742,16 +2786,14 @@ mod tests {
 
         // Construct this as pose instead of just orientation.
         // This time the translation should be in there as well, so we can compare directly to nav_types output.
-        let pose = unsafe {
-            RigidBodyTransform::<Ecef, PlaneEnu>::ecef_to_enu_at(
-                &Wgs84::builder()
-                    .latitude(lat)
-                    .expect("latitude is in-range")
-                    .longitude(long)
-                    .altitude(alt)
-                    .build(),
-            )
-        };
+        let pose = RigidBodyTransform::<Ecef, PlaneEnu>::ecef_to_enu_at(
+            &Wgs84::builder()
+                .latitude(lat)
+                .expect("latitude is in-range")
+                .longitude(long)
+                .altitude(alt)
+                .build(),
+        );
 
         let result_enu_east_in_ecef = pose.inverse_transform(point_on_east);
         assert_relative_eq!(result_enu_east_in_ecef, enu_east_in_ecef);
@@ -2768,8 +2810,8 @@ mod tests {
         let lat = d(52.);
         let long = d(-3.);
 
-        let ecef_to_enu = unsafe { Rotation::<Ecef, PlaneEnu>::ecef_to_enu_at(lat, long) };
-        let ecef_to_ned = unsafe { Rotation::<Ecef, PlaneNed>::ecef_to_ned_at(lat, long) };
+        let ecef_to_enu = Rotation::<Ecef, PlaneEnu>::ecef_to_enu_at(lat, long);
+        let ecef_to_ned = Rotation::<Ecef, PlaneNed>::ecef_to_ned_at(lat, long);
 
         let enu_point = coordinate!(e = m(10.), n = m(20.), u = m(5.); in PlaneEnu);
         let ned_point = coordinate!(n = m(20.), e = m(10.), d = m(-5.); in PlaneNed);
@@ -2783,16 +2825,14 @@ mod tests {
     #[test]
     fn enu_pose_serde() {
         // Test serialization/deserialization of ENU poses
-        let pose = unsafe {
-            RigidBodyTransform::new(
-                vector!(e = m(50.), n = m(45.), u = m(10.)),
-                Rotation::<PlaneEnu, PlaneFrd>::tait_bryan_builder()
-                    .yaw(d(15.))
-                    .pitch(d(0.))
-                    .roll(d(1.))
-                    .build(),
-            )
-        };
+        let pose = RigidBodyTransform::new(
+            vector!(e = m(50.), n = m(45.), u = m(10.)),
+            Rotation::<PlaneEnu, PlaneFrd>::tait_bryan_builder()
+                .yaw(d(15.))
+                .pitch(d(0.))
+                .roll(d(1.))
+                .build(),
+        );
 
         let ser = serde_yaml::to_string(&pose).unwrap();
         let de = serde_yaml::from_str::<RigidBodyTransform<PlaneEnu, PlaneFrd>>(&ser).unwrap();
@@ -2802,13 +2842,11 @@ mod tests {
     #[test]
     fn bearing_rotation_enu_to_frd() {
         // assume forward is pointing North
-        let enu_to_frd_pointing_north_rolled_upright = unsafe {
-            Rotation::<Enu, Frd>::tait_bryan_builder()
-                .yaw(d(90.))
-                .pitch(d(0.))
-                .roll(d(180.))
-                .build()
-        };
+        let enu_to_frd_pointing_north_rolled_upright = Rotation::<Enu, Frd>::tait_bryan_builder()
+            .yaw(d(90.))
+            .pitch(d(0.))
+            .roll(d(180.))
+            .build();
 
         // a bearing pointing North
         assert_relative_eq!(
@@ -2841,13 +2879,11 @@ mod tests {
         );
 
         // assume forward is pointing West
-        let enu_to_frd_pointing_west_rolled_upright = unsafe {
-            Rotation::<Enu, Frd>::tait_bryan_builder()
-                .yaw(d(180.)) // FRD X must rotate 180° to point West in ENU
-                .pitch(d(0.))
-                .roll(d(180.))
-                .build()
-        };
+        let enu_to_frd_pointing_west_rolled_upright = Rotation::<Enu, Frd>::tait_bryan_builder()
+            .yaw(d(180.)) // FRD X must rotate 180° to point West in ENU
+            .pitch(d(0.))
+            .roll(d(180.))
+            .build();
 
         // a bearing pointing West and Up
         assert_relative_eq!(
@@ -2880,13 +2916,12 @@ mod tests {
         );
 
         // assume forward is pointing North East at a 30° elevation
-        let enu_to_frd_pointing_north_east_and_up_rolled_upright = unsafe {
+        let enu_to_frd_pointing_north_east_and_up_rolled_upright =
             Rotation::<Enu, Frd>::tait_bryan_builder()
                 .yaw(d(45.))
                 .pitch(d(-30.)) // rotating FRD to point up
                 .roll(d(180.))
-                .build()
-        };
+                .build();
 
         // a bearing pointing North East and Down, slightly off from the FRD
         assert_relative_eq!(
@@ -2905,13 +2940,11 @@ mod tests {
         );
 
         // assume forward is pointing North
-        let enu_to_frd_pointing_north_inverted = unsafe {
-            Rotation::<Enu, Frd>::tait_bryan_builder()
-                .yaw(d(90.))
-                .pitch(d(0.))
-                .roll(d(0.))
-                .build()
-        };
+        let enu_to_frd_pointing_north_inverted = Rotation::<Enu, Frd>::tait_bryan_builder()
+            .yaw(d(90.))
+            .pitch(d(0.))
+            .roll(d(0.))
+            .build();
 
         // a bearing pointing 3° off East, a roll of 0° in ENU means the frame is "upside down" compared to FRD.
         assert_relative_eq!(
@@ -2929,13 +2962,12 @@ mod tests {
         );
 
         // assume forward is pointing North East at a 30° elevation but inverted
-        let enu_to_frd_pointing_north_east_and_inverted = unsafe {
+        let enu_to_frd_pointing_north_east_and_inverted =
             Rotation::<Enu, Frd>::tait_bryan_builder()
                 .yaw(d(45.))
                 .pitch(d(-30.)) // rotating FRD to point up
                 .roll(d(0.))
-                .build()
-        };
+                .build();
 
         // a bearing pointing North East and Down, a roll of 0° in ENU means the frame is "upside down" compared to FRD.
         assert_relative_eq!(
@@ -2959,9 +2991,9 @@ mod tests {
         let lon = d(-3.);
 
         // Check quaternion equality of chained rotation
-        let ecef_to_ned = unsafe { Rotation::<Ecef, PlaneNed>::ecef_to_ned_at(lat, lon) };
-        let ecef_to_enu = unsafe { Rotation::<Ecef, PlaneEnu>::ecef_to_enu_at(lat, lon) };
-        let ecef_to_ned_via_enu = unsafe { ecef_to_enu.into_ned_equivalent::<PlaneNed>() };
+        let ecef_to_ned = Rotation::<Ecef, PlaneNed>::ecef_to_ned_at(lat, lon);
+        let ecef_to_enu = Rotation::<Ecef, PlaneEnu>::ecef_to_enu_at(lat, lon);
+        let ecef_to_ned_via_enu = ecef_to_enu.into_ned_equivalent::<PlaneNed>();
         assert_relative_eq!(
             ecef_to_ned_via_enu.inner,
             ecef_to_ned.inner,
@@ -2976,7 +3008,7 @@ mod tests {
         assert_relative_eq!(ned_coord_actual, ned_coord_expected);
 
         // Check round trip
-        let enu_round_trip = unsafe { ecef_to_ned_via_enu.into_enu_equivalent::<PlaneEnu>() };
+        let enu_round_trip = ecef_to_ned_via_enu.into_enu_equivalent::<PlaneEnu>();
         assert_relative_eq!(enu_round_trip.inner, ecef_to_enu.inner, epsilon = 1e-10);
     }
 
@@ -2986,9 +3018,9 @@ mod tests {
         let lon = d(26.);
 
         // Check quaternion equality
-        let ecef_to_enu = unsafe { Rotation::<Ecef, PlaneEnu>::ecef_to_enu_at(lat, lon) };
-        let ecef_to_ned = unsafe { Rotation::<Ecef, PlaneNed>::ecef_to_ned_at(lat, lon) };
-        let ecef_to_enu_via_ned = unsafe { ecef_to_ned.into_enu_equivalent::<PlaneEnu>() };
+        let ecef_to_enu = Rotation::<Ecef, PlaneEnu>::ecef_to_enu_at(lat, lon);
+        let ecef_to_ned = Rotation::<Ecef, PlaneNed>::ecef_to_ned_at(lat, lon);
+        let ecef_to_enu_via_ned = ecef_to_ned.into_enu_equivalent::<PlaneEnu>();
         assert_relative_eq!(
             ecef_to_enu_via_ned.inner,
             ecef_to_enu.inner,
@@ -3003,7 +3035,7 @@ mod tests {
         assert_relative_eq!(enu_coord_actual, enu_coord_expected);
 
         // Check round trip
-        let ned_round_trip = unsafe { ecef_to_enu_via_ned.into_ned_equivalent::<PlaneNed>() };
+        let ned_round_trip = ecef_to_enu_via_ned.into_ned_equivalent::<PlaneNed>();
         assert_relative_eq!(ned_round_trip.inner, ecef_to_ned.inner, epsilon = 1e-10);
     }
 
@@ -3016,15 +3048,13 @@ mod tests {
 
         #[allow(deprecated)]
         let rotation_direct =
-            unsafe { Rotation::<PlaneNed, PlaneFrd>::from_tait_bryan_angles(yaw, pitch, roll) };
+            Rotation::<PlaneNed, PlaneFrd>::from_tait_bryan_angles(yaw, pitch, roll);
 
-        let rotation_builder = unsafe {
-            Rotation::<PlaneNed, PlaneFrd>::tait_bryan_builder()
-                .yaw(yaw)
-                .pitch(pitch)
-                .roll(roll)
-                .build()
-        };
+        let rotation_builder = Rotation::<PlaneNed, PlaneFrd>::tait_bryan_builder()
+            .yaw(yaw)
+            .pitch(pitch)
+            .roll(roll)
+            .build();
 
         assert_relative_eq!(rotation_direct.inner, rotation_builder.inner);
     }
@@ -3068,7 +3098,7 @@ mod tests {
         let builder = builder.roll(d(30.));
 
         // Can call build after roll
-        let _rotation = unsafe { builder.build() };
+        let _rotation = builder.build();
 
         // There are compile_fail tests that check that other orders will not work
     }
@@ -3107,18 +3137,15 @@ mod tests {
 
     #[test]
     fn rotation_quaternion_identity() {
-        let identity =
-            unsafe { Rotation::<PlaneNed, PlaneFrd>::from_quaternion(1.0, 0.0, 0.0, 0.0) };
-        let expected = unsafe { Rotation::<PlaneNed, PlaneFrd>::identity() };
+        let identity = Rotation::<PlaneNed, PlaneFrd>::from_quaternion(1.0, 0.0, 0.0, 0.0);
+        let expected = Rotation::<PlaneNed, PlaneFrd>::identity();
         assert_relative_eq!(identity, expected);
     }
 
     #[test]
     fn rotation_quaternion_normalization() {
-        let from_unit =
-            unsafe { Rotation::<PlaneNed, PlaneFrd>::from_quaternion(1.0, 0.0, 0.0, 0.0) };
-        let from_scaled =
-            unsafe { Rotation::<PlaneNed, PlaneFrd>::from_quaternion(5.0, 0.0, 0.0, 0.0) };
+        let from_unit = Rotation::<PlaneNed, PlaneFrd>::from_quaternion(1.0, 0.0, 0.0, 0.0);
+        let from_scaled = Rotation::<PlaneNed, PlaneFrd>::from_quaternion(5.0, 0.0, 0.0, 0.0);
         assert_relative_eq!(from_unit, from_scaled);
     }
 
@@ -3128,16 +3155,14 @@ mod tests {
         let pitch = d(45.);
         let roll = d(5.);
 
-        let from_angles = unsafe {
-            Rotation::<PlaneNed, PlaneFrd>::tait_bryan_builder()
-                .yaw(yaw)
-                .pitch(pitch)
-                .roll(roll)
-                .build()
-        };
+        let from_angles = Rotation::<PlaneNed, PlaneFrd>::tait_bryan_builder()
+            .yaw(yaw)
+            .pitch(pitch)
+            .roll(roll)
+            .build();
 
         let (w, i, j, k) = from_angles.to_quaternion();
-        let from_quat = unsafe { Rotation::<PlaneNed, PlaneFrd>::from_quaternion(w, i, j, k) };
+        let from_quat = Rotation::<PlaneNed, PlaneFrd>::from_quaternion(w, i, j, k);
 
         let point = coordinate!(n = m(100.), e = m(50.), d = m(25.); in PlaneNed);
 
@@ -3148,7 +3173,7 @@ mod tests {
     fn manual_quaternion_construction_compound_rotate() {
         // Create a rotation from the unit quaternion (1/2, 1/2, 1/2, 1/2), which cyclically maps
         // the (1,0,0), (0,1,0), (0,0,1) vectors to (0,1,0), (0,0,1), and (1,0,0), respectively.
-        let rotation = unsafe { Rotation::<Ecef, Ecef>::from_quaternion(0.5, 0.5, 0.5, 0.5) };
+        let rotation = Rotation::<Ecef, Ecef>::from_quaternion(0.5, 0.5, 0.5, 0.5);
 
         let a = coordinate!(x = m(1.0), y = m(0.0), z = m(0.0); in Ecef);
         let b = coordinate!(x = m(0.0), y = m(1.0), z = m(0.0); in Ecef);
@@ -3189,16 +3214,14 @@ mod tests {
         #[case] q: (f64, f64, f64, f64),
         #[case] ypr: (Angle, Angle, Angle),
     ) {
-        let q_rotation = unsafe { Rotation::<Ecef, Ecef>::from_quaternion(q.0, q.1, q.2, q.3) };
+        let q_rotation = Rotation::<Ecef, Ecef>::from_quaternion(q.0, q.1, q.2, q.3);
         // Negate the angles, as the rotation is a rotation _of_ the transformed vector _in_ the
         // rotated system, see the `from_tait_bryan_angles` documentation for details.
-        let ypr_rotation = unsafe {
-            Rotation::<Ecef, Ecef>::tait_bryan_builder()
-                .yaw(-ypr.0)
-                .pitch(-ypr.1)
-                .roll(-ypr.2)
-                .build()
-        };
+        let ypr_rotation = Rotation::<Ecef, Ecef>::tait_bryan_builder()
+            .yaw(-ypr.0)
+            .pitch(-ypr.1)
+            .roll(-ypr.2)
+            .build();
 
         let x = coordinate!(x = m(1.0), y = m(0.0), z = m(0.0); in Ecef);
         let y = coordinate!(x = m(0.0), y = m(1.0), z = m(0.0); in Ecef);
@@ -3211,14 +3234,12 @@ mod tests {
 
     #[test]
     fn rotation_and_then_rotation() {
-        let ecef_to_ned = unsafe { Rotation::<Ecef, PlaneNed>::ecef_to_ned_at(d(52.), d(-3.)) };
-        let ned_to_frd = unsafe {
-            Rotation::<PlaneNed, PlaneFrd>::tait_bryan_builder()
-                .yaw(d(90.))
-                .pitch(d(45.))
-                .roll(d(0.))
-                .build()
-        };
+        let ecef_to_ned = Rotation::<Ecef, PlaneNed>::ecef_to_ned_at(d(52.), d(-3.));
+        let ned_to_frd = Rotation::<PlaneNed, PlaneFrd>::tait_bryan_builder()
+            .yaw(d(90.))
+            .pitch(d(45.))
+            .roll(d(0.))
+            .build();
 
         let ecef_to_frd_mul = ecef_to_ned * ned_to_frd;
         let ecef_to_frd_and_then = ecef_to_ned.and_then(ned_to_frd);
@@ -3232,17 +3253,15 @@ mod tests {
 
     #[test]
     fn rotation_and_then_rigid_body_transform() {
-        let ecef_to_ned = unsafe { Rotation::<Ecef, PlaneNed>::ecef_to_ned_at(d(52.), d(-3.)) };
-        let ned_to_frd = unsafe {
-            RigidBodyTransform::<PlaneNed, PlaneFrd>::new(
-                vector!(n = m(10.), e = m(20.), d = m(5.)),
-                Rotation::<PlaneNed, PlaneFrd>::tait_bryan_builder()
-                    .yaw(d(90.))
-                    .pitch(d(45.))
-                    .roll(d(0.))
-                    .build(),
-            )
-        };
+        let ecef_to_ned = Rotation::<Ecef, PlaneNed>::ecef_to_ned_at(d(52.), d(-3.));
+        let ned_to_frd = RigidBodyTransform::<PlaneNed, PlaneFrd>::new(
+            vector!(n = m(10.), e = m(20.), d = m(5.)),
+            Rotation::<PlaneNed, PlaneFrd>::tait_bryan_builder()
+                .yaw(d(90.))
+                .pitch(d(45.))
+                .roll(d(0.))
+                .build(),
+        );
 
         let ecef_to_frd = ecef_to_ned.and_then(ned_to_frd);
 
@@ -3255,17 +3274,15 @@ mod tests {
 
     #[test]
     fn rotation_mul_rigid_body_transform() {
-        let ecef_to_ned = unsafe { Rotation::<Ecef, PlaneNed>::ecef_to_ned_at(d(52.), d(-3.)) };
-        let ned_to_frd = unsafe {
-            RigidBodyTransform::<PlaneNed, PlaneFrd>::new(
-                vector!(n = m(10.), e = m(20.), d = m(5.)),
-                Rotation::<PlaneNed, PlaneFrd>::tait_bryan_builder()
-                    .yaw(d(90.))
-                    .pitch(d(45.))
-                    .roll(d(0.))
-                    .build(),
-            )
-        };
+        let ecef_to_ned = Rotation::<Ecef, PlaneNed>::ecef_to_ned_at(d(52.), d(-3.));
+        let ned_to_frd = RigidBodyTransform::<PlaneNed, PlaneFrd>::new(
+            vector!(n = m(10.), e = m(20.), d = m(5.)),
+            Rotation::<PlaneNed, PlaneFrd>::tait_bryan_builder()
+                .yaw(d(90.))
+                .pitch(d(45.))
+                .roll(d(0.))
+                .build(),
+        );
 
         let ecef_to_frd = ecef_to_ned * ned_to_frd;
 
@@ -3284,19 +3301,15 @@ mod tests {
         use uom::si::f64::{Acceleration, Velocity};
         use uom::si::velocity::meter_per_second;
 
-        let rotation = unsafe {
-            Rotation::<PlaneFrd, SensorFrd>::tait_bryan_builder()
-                .yaw(d(90.))
-                .pitch(d(0.))
-                .roll(d(0.))
-                .build()
-        };
-        let transform = unsafe {
-            RigidBodyTransform::new(
-                vector!(f = m(10.), r = m(0.), d = m(0.); in PlaneFrd),
-                rotation,
-            )
-        };
+        let rotation = Rotation::<PlaneFrd, SensorFrd>::tait_bryan_builder()
+            .yaw(d(90.))
+            .pitch(d(0.))
+            .roll(d(0.))
+            .build();
+        let transform = RigidBodyTransform::new(
+            vector!(f = m(10.), r = m(0.), d = m(0.); in PlaneFrd),
+            rotation,
+        );
 
         // Velocity: 5 m/s forward in PlaneFrd should become 5 m/s right in SensorFrd
         // after a 90-degree yaw rotation.
@@ -3348,5 +3361,106 @@ mod tests {
         let acc_rev_transformed: AccelerationVector<PlaneFrd> = transform * expected_acc;
         assert_relative_eq!(acc_rev_rotated, acc);
         assert_relative_eq!(acc_rev_transformed, acc);
+    }
+
+    fn quaternion(w: f64, i: f64, j: f64, k: f64) -> Rotation<PlaneNed, PlaneFrd> {
+        Rotation::from_quaternion(w, i, j, k)
+    }
+
+    #[test]
+    fn a_quaternion_and_its_negation_are_one_rotation() {
+        let (q, minus_q) = (quaternion(0.8, 0.6, 0., 0.), quaternion(-0.8, -0.6, 0., 0.));
+        assert_eq!(q, minus_q);
+        assert_abs_diff_eq!(q, minus_q);
+        assert_relative_eq!(q, minus_q);
+        assert_relative_eq!(q.nlerp(&minus_q, 0.5), q);
+    }
+
+    #[test]
+    fn from_quaternion_takes_a_quaternion_of_any_scale() {
+        let unit = quaternion(0.8, 0.6, 0., 0.);
+        assert_relative_eq!(quaternion(0.8e200, 0.6e200, 0., 0.), unit);
+        assert_relative_eq!(quaternion(0.8e-200, 0.6e-200, 0., 0.), unit);
+    }
+
+    #[test]
+    fn from_quaternion_of_a_nan_is_a_nan_rotation() {
+        let (w, i, j, k) = quaternion(f64::NAN, 0., 0., 0.).to_quaternion();
+        assert!([w, i, j, k].iter().all(|c| c.is_nan()));
+    }
+
+    #[test]
+    fn try_from_quaternion_rejects_a_zero_or_non_finite_quaternion() {
+        for q in [[0.; 4], [f64::NAN, 0., 0., 0.], [f64::INFINITY, 0., 0., 0.]] {
+            let rotation =
+                Rotation::<PlaneNed, PlaneFrd>::try_from_quaternion(q[0], q[1], q[2], q[3]);
+            assert!(rotation.is_none(), "{q:?}");
+        }
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn deserialize_keeps_a_unit_quaternion() {
+        let rotation = Rotation::<PlaneNed, PlaneFrd>::tait_bryan_builder()
+            .yaw(d(30.))
+            .pitch(d(20.))
+            .roll(d(10.))
+            .build();
+        let yaml = serde_yaml::to_string(&rotation).unwrap();
+        let back: Rotation<PlaneNed, PlaneFrd> = serde_yaml::from_str(&yaml).unwrap();
+        assert_eq!(back.to_quaternion(), rotation.to_quaternion());
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn deserialize_normalises_a_quaternion() {
+        let rotation: Rotation<PlaneNed, PlaneFrd> = serde_yaml::from_str("[0, 0, 0, 2]").unwrap();
+        assert_relative_eq!(rotation, quaternion(1., 0., 0., 0.));
+
+        let yaml = "rotation: [0, 0, 0, 2]\ntranslation: [0, 0, 0]";
+        let transform: RigidBodyTransform<PlaneNed, PlaneFrd> = serde_yaml::from_str(yaml).unwrap();
+        let point = coordinate!(n = m(1.), e = m(2.), d = m(3.); in PlaneNed);
+        assert_relative_eq!(
+            transform.transform(point),
+            coordinate!(f = m(1.), r = m(2.), d = m(3.); in PlaneFrd)
+        );
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn deserialize_rejects_a_zero_quaternion() {
+        assert!(serde_yaml::from_str::<Rotation<PlaneNed, PlaneFrd>>("[0, 0, 0, 0]").is_err());
+        let yaml = "rotation: [0, 0, 0, 0]\ntranslation: [0, 0, 0]";
+        assert!(serde_yaml::from_str::<RigidBodyTransform<PlaneNed, PlaneFrd>>(yaml).is_err());
+    }
+
+    fn rotation_vector(v: [f64; 3]) -> Rotation<PlaneNed, PlaneFrd> {
+        Rotation::from_rotation_vector(v)
+    }
+
+    #[test]
+    fn a_rotation_vector_round_trips() {
+        for v in [[0.1, -0.2, 0.3], [1e-18, 0., 0.], [0.; 3]] {
+            let back = Vector3::from(rotation_vector(v).to_rotation_vector());
+            assert_relative_eq!(back, Vector3::from(v), epsilon = 0., max_relative = 1e-15);
+        }
+    }
+
+    #[test]
+    fn a_rotation_vector_past_pi_is_the_shorter_way_round() {
+        let v = rotation_vector([1.5 * core::f64::consts::PI, 0., 0.]).to_rotation_vector();
+        assert_relative_eq!(v[0], -0.5 * core::f64::consts::PI);
+    }
+
+    #[test]
+    fn a_nan_rotation_has_a_nan_rotation_vector() {
+        let v = rotation_vector([f64::NAN, 0., 0.]).to_rotation_vector();
+        assert!(v.iter().all(|c| c.is_nan()), "{v:?}");
+    }
+
+    #[test]
+    fn a_rotation_vector_is_the_log_of_its_quaternion() {
+        let (s, c) = (0.25_f64.sin(), 0.25_f64.cos());
+        assert_relative_eq!(rotation_vector([0., 0., 0.5]), quaternion(c, 0., 0., s));
     }
 }
