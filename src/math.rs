@@ -23,7 +23,7 @@ use crate::geodetic::Wgs84;
 use crate::systems::EquivalentTo;
 use crate::vectors::{LengthBasedComponents, Vector};
 use crate::{
-    Bearing, CoordinateSystem, Isometry3, Quaternion, UnitQuaternion,
+    Bearing, CoordinateSystem, Isometry3, Quaternion, UnitQuaternion, Vector3,
     systems::{EnuLike, NedLike},
 };
 use core::convert::From;
@@ -347,6 +347,53 @@ where
 }
 
 impl<From, To> Rotation<From, To> {
+    /// Constructs a rotation from a rotation vector: an axis scaled by an angle in radians.
+    ///
+    /// `from_rotation_vector(v)` is [`Rotation::from_quaternion`] of `exp(v)`, and
+    /// [`Rotation::to_rotation_vector`] is its inverse.
+    ///
+    /// # Safety
+    ///
+    /// The rotation vector must rotate from `From` to `To`, as for [`Rotation::from_quaternion`].
+    #[must_use]
+    pub unsafe fn from_rotation_vector(axis_angle: [f64; 3]) -> Self {
+        // `sin(θ/2)/θ` keeps an angle that `from_scaled_axis` would round to zero.
+        let v = Vector3::from(axis_angle);
+        let theta = v.norm();
+        let (w, scale) = match theta {
+            0. => (1., 0.),
+            _ => (
+                FloatMath::cos(theta / 2.),
+                FloatMath::sin(theta / 2.) / theta,
+            ),
+        };
+        Self {
+            inner: UnitQuaternion::new_normalize(Quaternion::from_parts(w, v * scale)).inverse(),
+            from: PhantomData,
+            to: PhantomData,
+        }
+    }
+
+    /// The rotation vector of [`Rotation::from_rotation_vector`], with an angle in `[0, π]`.
+    #[must_use]
+    pub fn to_rotation_vector(&self) -> [f64; 3] {
+        // `scaled_axis` is zero for a quaternion with no axis, which a NaN one has.
+        if self.inner.coords.iter().any(|c| c.is_nan()) {
+            return [f64::NAN; 3];
+        }
+        self.inner.inverse().scaled_axis().into()
+    }
+
+    /// The same rotation with a quaternion of unit length. Rounding moves a quaternion off unit
+    /// length over many compositions.
+    #[must_use]
+    pub fn renormalized(&self) -> Self {
+        Self {
+            inner: UnitQuaternion::new_normalize(self.inner.into_inner()),
+            ..*self
+        }
+    }
+
     /// Constructs a rotation between two [`CoordinateSystem`]s using ([intrinsic]) yaw, pitch, and
     /// roll [Tait-Bryan angles][tb].
     ///
@@ -3484,5 +3531,35 @@ mod tests {
         assert!(serde_yaml::from_str::<Rotation<PlaneNed, PlaneFrd>>("[0, 0, 0, 0]").is_err());
         let yaml = "rotation: [0, 0, 0, 0]\ntranslation: [0, 0, 0]";
         assert!(serde_yaml::from_str::<RigidBodyTransform<PlaneNed, PlaneFrd>>(yaml).is_err());
+    }
+
+    fn rotation_vector(v: [f64; 3]) -> Rotation<PlaneNed, PlaneFrd> {
+        unsafe { Rotation::from_rotation_vector(v) }
+    }
+
+    #[test]
+    fn a_rotation_vector_round_trips() {
+        for v in [[0.1, -0.2, 0.3], [1e-18, 0., 0.], [0.; 3]] {
+            let back = Vector3::from(rotation_vector(v).to_rotation_vector());
+            assert_relative_eq!(back, Vector3::from(v), epsilon = 0., max_relative = 1e-15);
+        }
+    }
+
+    #[test]
+    fn a_rotation_vector_past_pi_is_the_shorter_way_round() {
+        let v = rotation_vector([1.5 * core::f64::consts::PI, 0., 0.]).to_rotation_vector();
+        assert_relative_eq!(v[0], -0.5 * core::f64::consts::PI);
+    }
+
+    #[test]
+    fn a_nan_rotation_has_a_nan_rotation_vector() {
+        let v = rotation_vector([f64::NAN, 0., 0.]).to_rotation_vector();
+        assert!(v.iter().all(|c| c.is_nan()), "{v:?}");
+    }
+
+    #[test]
+    fn a_rotation_vector_is_the_log_of_its_quaternion() {
+        let (s, c) = (0.25_f64.sin(), 0.25_f64.cos());
+        assert_relative_eq!(rotation_vector([0., 0., 0.5]), quaternion(c, 0., 0., s));
     }
 }

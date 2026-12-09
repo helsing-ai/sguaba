@@ -294,6 +294,7 @@ use systems::{Ecef, EnuLike, FrdLike, NedLike, Wgs84};
 #[macro_use]
 mod coordinate_systems;
 
+mod angular;
 mod coordinates;
 mod directions;
 mod float_math;
@@ -384,4 +385,5 @@ pub mod vector {
     pub type AccelerationVector<In> = Vector<In, typenum::N2>;
 }
 
+pub use angular::AngularVelocity;
 pub use vectors::Vector;
