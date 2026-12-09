@@ -211,13 +211,11 @@ mod tests {
 
     #[test]
     fn a_rotation_turns_an_angular_velocity_as_it_turns_a_vector() {
-        let rotation = unsafe {
-            crate::math::Rotation::<TestNed, TestFrd>::tait_bryan_builder()
-                .yaw(Angle::new::<degree>(30.))
-                .pitch(Angle::new::<degree>(20.))
-                .roll(Angle::new::<degree>(10.))
-                .build()
-        };
+        let rotation = crate::math::Rotation::<TestNed, TestFrd>::tait_bryan_builder()
+            .yaw(Angle::new::<degree>(30.))
+            .pitch(Angle::new::<degree>(20.))
+            .roll(Angle::new::<degree>(10.))
+            .build();
         let rate = AngularVelocity::<TestNed>::from_radians_per_second([1., 2., 3.]);
         let vector = Vector::<TestNed>::from(Coordinate::<TestNed>::build(NedComponents {
             north: Length::new::<meter>(1.),

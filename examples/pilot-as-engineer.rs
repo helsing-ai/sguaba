@@ -47,13 +47,13 @@ fn main() {
 
     // to convert between NED and ECEF, we need a transform between the two.
     // this transform depends on where on the globe you are, so it takes the WGS84 position:
-    // SAFETY: we're claiming that `wgs84` is the location of `PlaneNed`'s origin.
-    let ecef_to_plane_ned = unsafe { RigidBodyTransform::ecef_to_ned_at(&wgs84) };
+    // Frame assertion: we claim that `wgs84` is the location of `PlaneNed`'s origin.
+    let ecef_to_plane_ned = RigidBodyTransform::ecef_to_ned_at(&wgs84);
 
     // to convert between FRD (which the observation was made in) and NED,
     // we just need the plane's orientation, which we have from the instruments!
-    // SAFETY: we're claiming that the given NED orientation makes up the axes of `PlaneFrd`.
-    let plane_ned_to_plane_frd = unsafe { orientation_in_ned.map_as_zero_in::<PlaneFrd>() };
+    // Frame assertion: we claim that the given NED orientation makes up the axes of `PlaneFrd`.
+    let plane_ned_to_plane_frd = orientation_in_ned.map_as_zero_in::<PlaneFrd>();
 
     // these transformations can be chained to go from ECEF to NED.
     // this chaining would fail to compile if you got the arguments wrong!

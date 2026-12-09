@@ -46,15 +46,11 @@ fn benchmark_rotations(c: &mut Criterion) {
     let mut group = c.benchmark_group("ecef_to_local");
 
     group.bench_function("ecef_to_ned_at", |b| {
-        b.iter(|| unsafe {
-            RigidBodyTransform::<Ecef, PlaneNed>::ecef_to_ned_at(black_box(&fuji))
-        });
+        b.iter(|| RigidBodyTransform::<Ecef, PlaneNed>::ecef_to_ned_at(black_box(&fuji)));
     });
 
     group.bench_function("ecef_to_enu_at", |b| {
-        b.iter(|| unsafe {
-            RigidBodyTransform::<Ecef, PlaneEnu>::ecef_to_enu_at(black_box(&fuji))
-        });
+        b.iter(|| RigidBodyTransform::<Ecef, PlaneEnu>::ecef_to_enu_at(black_box(&fuji)));
     });
 
     group.finish();

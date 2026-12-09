@@ -57,15 +57,15 @@ where
 /// happen in either direction. This should always be safe since if the transform is identity from
 /// `A` to `B`, it better also be from `B` to `A`.
 ///
-/// # Safety
+/// # Frame assertion
 ///
-/// This trait is unsafe to implement because it allows moving between types annotated with two
-/// different coordinate systems without performing any transform on them. If a transform actually
-/// _is_ needed (and thus this implementation is incorrect), this would violate type safety.
-pub unsafe trait EquivalentTo<OtherCoordinateSystem> {}
+/// Implementing this trait asserts that the two coordinate systems have identical axes, so a value
+/// in one may stand in for a value in the other with no transform. If a transform actually _is_
+/// needed, the implementation is incorrect and would violate type safety.
+pub trait EquivalentTo<OtherCoordinateSystem> {}
 
 /// All coordinate systems are equivalent to themselves.
-unsafe impl<System> EquivalentTo<System> for System {}
+impl<System> EquivalentTo<System> for System {}
 
 /// Defines the meaning of "bearing" (ie, azimuth and elevation) in a coordinate system.
 ///

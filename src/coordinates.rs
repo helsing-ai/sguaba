@@ -37,7 +37,8 @@ use serde::{Deserialize, Serialize};
 ///
 /// <div class="warning">
 ///
-/// Note that this type implements `Deserialize` despite having `unsafe` constructors -- this is
+/// Note that this type implements `Deserialize` even though its constructors assert a frame
+/// relationship -- this is
 /// because doing otherwise would be extremely unergonomic. However, when deserializing, the
 /// coordinate system of the deserialized value is _not_ checked, so this is a foot-gun to be
 /// mindful of.
@@ -409,7 +410,7 @@ impl<In> Coordinate<In> {
     /// Or, if you prefer a more mathematical description: this defines the pose of the whole
     /// coordinate system `To` _in_ `In`.
     ///
-    /// # Safety
+    /// # Frame assertion
     ///
     /// <div class="warning">
     ///
@@ -451,7 +452,7 @@ impl<In> Coordinate<In> {
     /// // of arrival vector), we need to map from one space to the other. so, we
     /// // declare that the plane's position in ECEF is zero (ie, origin) in
     /// // `PlaneCenteredEcef`:
-    /// let ecef_to_plane_centered_ecef = unsafe { position.map_as_zero_in::<PlaneCenteredEcef>() };
+    /// let ecef_to_plane_centered_ecef = position.map_as_zero_in::<PlaneCenteredEcef>();
     ///
     /// // this transformation lets us move from ECEF to plane-centered ECEF
     /// // and vice-versa:
@@ -460,10 +461,8 @@ impl<In> Coordinate<In> {
     #[doc(alias = "as_transform_to")]
     #[doc(alias = "defines_pose_of")]
     #[must_use]
-    pub unsafe fn map_as_zero_in<To>(self) -> RigidBodyTransform<In, To> {
-        unsafe {
-            engineering::Pose::new(self, engineering::Orientation::aligned()).map_as_zero_in()
-        }
+    pub fn map_as_zero_in<To>(self) -> RigidBodyTransform<In, To> {
+        engineering::Pose::new(self, engineering::Orientation::aligned()).map_as_zero_in()
     }
 
     /// Casts the coordinate system type parameter of the coordinate to the equivalent coordinate
@@ -481,9 +480,9 @@ impl<In> Coordinate<In> {
     /// system!(struct PlaneNedFromCrate1 using NED);
     /// system!(struct PlaneNedFromCrate2 using NED);
     ///
-    /// // SAFETY: these are truly the same thing just defined in different places
-    /// unsafe impl EquivalentTo<PlaneNedFromCrate1> for PlaneNedFromCrate2 {}
-    /// unsafe impl EquivalentTo<PlaneNedFromCrate2> for PlaneNedFromCrate1 {}
+    /// // FRAME ASSERTION: these are truly the same thing just defined in different places
+    /// impl EquivalentTo<PlaneNedFromCrate1> for PlaneNedFromCrate2 {}
+    /// impl EquivalentTo<PlaneNedFromCrate2> for PlaneNedFromCrate1 {}
     ///
     /// let zero = Length::new::<meter>(0.);
     /// let unit = Length::new::<meter>(1.);

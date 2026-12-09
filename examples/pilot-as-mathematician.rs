@@ -50,14 +50,14 @@ fn main() {
         .build();
 
     // we need to find the ECEF<>NED transform for the plane's location
-    // SAFETY: we're claiming that `wgs84` is the location of `PlaneNed`'s origin.
-    let ecef_to_plane_ned = unsafe { RigidBodyTransform::ecef_to_ned_at(&wgs84) };
+    // Frame assertion: we claim that `wgs84` is the location of `PlaneNed`'s origin.
+    let ecef_to_plane_ned = RigidBodyTransform::ecef_to_ned_at(&wgs84);
     // the plane's orientation in NED is really a rotation and translation in ECEF
     let pose_in_ecef = ecef_to_plane_ned * orientation_in_ned;
     // that rotation and translation is exactly equal to the FRD of the plane
     // we could also have just constructed this rotation directly instead of an `Orientation`
-    // SAFETY: `PlaneNed` is the orientation of the plane's FRD body axes (ie, `PlaneFrd`).
-    let ecef_to_frd = unsafe { pose_in_ecef.map_as_zero_in::<PlaneFrd>() };
+    // Frame assertion: `PlaneNed` is the orientation of the plane's FRD body axes (ie, `PlaneFrd`).
+    let ecef_to_frd = pose_in_ecef.map_as_zero_in::<PlaneFrd>();
     // and we can apply that transform to the original observation to get it in ECEF
     let observation_in_ecef: Coordinate<Ecef> = ecef_to_frd * observation;
     // which we can then turn into WGS84 lat/lon/altitude!
