@@ -23,10 +23,11 @@ use crate::geodetic::Wgs84;
 use crate::systems::EquivalentTo;
 use crate::vectors::{LengthBasedComponents, Vector};
 use crate::{
-    Bearing, CoordinateSystem, Isometry3, UnitQuaternion,
+    Bearing, CoordinateSystem, Isometry3, Quaternion, UnitQuaternion,
     systems::{EnuLike, NedLike},
 };
 use core::convert::From;
+use core::f64::consts::FRAC_1_SQRT_2;
 use core::fmt;
 use core::fmt::{Display, Formatter};
 use core::marker::PhantomData;
@@ -160,34 +161,41 @@ where
     /// Furthermore, this function only applies rotation and _not_ translation, and is therefore
     /// not appropriate for turning [`Ecef`] into `To` on its own. See
     /// [`RigidBodyTransform::ecef_to_ned_at`].
+    #[cfg(test)]
     unsafe fn ecef_to_ned_at(latitude: impl Into<Angle>, longitude: impl Into<Angle>) -> Self {
-        let phi = latitude.into().get::<radian>();
-        let lambda = longitude.into().get::<radian>();
+        let (sin_half_phi, cos_half_phi) =
+            FloatMath::sin_cos(0.5 * latitude.into().get::<radian>());
+        let (sin_half_lambda, cos_half_lambda) =
+            FloatMath::sin_cos(0.5 * longitude.into().get::<radian>());
+        unsafe {
+            Self::ecef_to_ned_from_half_trig(
+                sin_half_phi,
+                cos_half_phi,
+                sin_half_lambda,
+                cos_half_lambda,
+            )
+        }
+    }
 
-        let sin_phi = FloatMath::sin(phi);
-        let cos_phi = FloatMath::cos(phi);
-        let sin_lambda = FloatMath::sin(lambda);
-        let cos_lambda = FloatMath::cos(lambda);
-
-        // Equation 3 has column E, N, U
-        // With N, E, D = N, E, -U
-        // this yields
-        let matrix = Matrix3::new(
-            -cos_lambda * sin_phi,
-            -sin_lambda,
-            -cos_lambda * cos_phi,
-            -sin_lambda * sin_phi,
-            cos_lambda,
-            -sin_lambda * cos_phi,
-            cos_phi,
-            0.,
-            -sin_phi,
+    #[inline]
+    unsafe fn ecef_to_ned_from_half_trig(
+        sin_half_phi: f64,
+        cos_half_phi: f64,
+        sin_half_lambda: f64,
+        cos_half_lambda: f64,
+    ) -> Self {
+        // R_ned_to_ecef = R_z(lambda) * R_y(-phi - pi/2)
+        // alpha = (-phi - pi/2) / 2 = -phi/2 - pi/4
+        let cos_alpha = (cos_half_phi - sin_half_phi) * FRAC_1_SQRT_2;
+        let sin_alpha = -(cos_half_phi + sin_half_phi) * FRAC_1_SQRT_2;
+        let q = Quaternion::new(
+            cos_half_lambda * cos_alpha,
+            -sin_half_lambda * sin_alpha,
+            cos_half_lambda * sin_alpha,
+            sin_half_lambda * cos_alpha,
         );
-        // Orthonormal with determinant +1, precondition for from_matrix_unchecked
-        let rot = Rotation3::from_matrix_unchecked(matrix);
-
         Self {
-            inner: UnitQuaternion::from_rotation_matrix(&rot),
+            inner: UnitQuaternion::new_unchecked(q),
             from: PhantomData,
             to: PhantomData,
         }
@@ -217,33 +225,38 @@ where
     /// Furthermore, this function only applies rotation and _not_ translation, and is therefore
     /// not appropriate for turning [`Ecef`] into `To` on its own. See
     /// [`RigidBodyTransform::ecef_to_enu_at`].
+    #[cfg(test)]
     unsafe fn ecef_to_enu_at(latitude: impl Into<Angle>, longitude: impl Into<Angle>) -> Self {
-        let phi = latitude.into().get::<radian>();
-        let lambda = longitude.into().get::<radian>();
+        let (sin_half_phi, cos_half_phi) =
+            FloatMath::sin_cos(0.5 * latitude.into().get::<radian>());
+        let (sin_half_lambda, cos_half_lambda) =
+            FloatMath::sin_cos(0.5 * longitude.into().get::<radian>());
+        unsafe {
+            Self::ecef_to_enu_from_half_trig(
+                sin_half_phi,
+                cos_half_phi,
+                sin_half_lambda,
+                cos_half_lambda,
+            )
+        }
+    }
 
-        let sin_phi = FloatMath::sin(phi);
-        let cos_phi = FloatMath::cos(phi);
-        let sin_lambda = FloatMath::sin(lambda);
-        let cos_lambda = FloatMath::cos(lambda);
-
-        // Standard ENU transformation matrix from ECEF coordinates
-        // East, North, Up = E, N, U (no column swapping or negation like NED)
-        let matrix = Matrix3::new(
-            -sin_lambda,
-            -cos_lambda * sin_phi,
-            cos_lambda * cos_phi,
-            cos_lambda,
-            -sin_lambda * sin_phi,
-            sin_lambda * cos_phi,
-            0.,
-            cos_phi,
-            sin_phi,
-        );
-        // Orthonormal with determinant +1, precondition for from_matrix_unchecked
-        let rot = Rotation3::from_matrix_unchecked(matrix);
-
+    #[inline]
+    unsafe fn ecef_to_enu_from_half_trig(
+        sin_half_phi: f64,
+        cos_half_phi: f64,
+        sin_half_lambda: f64,
+        cos_half_lambda: f64,
+    ) -> Self {
+        // R_enu_to_ecef = R_z(lambda + pi/2) * R_x(pi/2 - phi)
+        // Factoring (1/sqrt(2)) * (1/sqrt(2)) = 0.5 avoids irrational constants.
+        let u = 0.5 * (cos_half_lambda - sin_half_lambda);
+        let v = 0.5 * (cos_half_lambda + sin_half_lambda);
+        let a = cos_half_phi + sin_half_phi;
+        let b = cos_half_phi - sin_half_phi;
+        let q = Quaternion::new(u * a, u * b, v * b, v * a);
         Self {
-            inner: UnitQuaternion::from_rotation_matrix(&rot),
+            inner: UnitQuaternion::new_unchecked(q),
             from: PhantomData,
             to: PhantomData,
         }
@@ -1038,11 +1051,28 @@ where
     /// that are typed to be in `To` but are in fact not.
     #[must_use]
     pub unsafe fn ecef_to_ned_at(position: &Wgs84) -> Self {
-        let ecef = Coordinate::<Ecef>::from_wgs84(position);
+        let (sin_half_phi, cos_half_phi) =
+            FloatMath::sin_cos(0.5 * position.latitude.get::<radian>());
+        let (sin_half_lambda, cos_half_lambda) =
+            FloatMath::sin_cos(0.5 * position.longitude.get::<radian>());
+        let ecef = Coordinate::<Ecef>::from_wgs84_with_half_trig(
+            sin_half_phi,
+            cos_half_phi,
+            sin_half_lambda,
+            cos_half_lambda,
+            position.altitude().get::<uom::si::length::meter>(),
+        );
         let translation = Vector::from(ecef);
 
         // SAFETY: same safety caveat as us + we will also apply the necessary translation.
-        let rotation = unsafe { Rotation::ecef_to_ned_at(position.latitude, position.longitude) };
+        let rotation = unsafe {
+            Rotation::ecef_to_ned_from_half_trig(
+                sin_half_phi,
+                cos_half_phi,
+                sin_half_lambda,
+                cos_half_lambda,
+            )
+        };
 
         // SAFETY: this is indeed a correct transform from ECEF to an NED at `position`.
         unsafe { Self::new(translation, rotation) }
@@ -1070,11 +1100,28 @@ where
     /// that are typed to be in `To` but are in fact not.
     #[must_use]
     pub unsafe fn ecef_to_enu_at(position: &Wgs84) -> Self {
-        let ecef = Coordinate::<Ecef>::from_wgs84(position);
+        let (sin_half_phi, cos_half_phi) =
+            FloatMath::sin_cos(0.5 * position.latitude.get::<radian>());
+        let (sin_half_lambda, cos_half_lambda) =
+            FloatMath::sin_cos(0.5 * position.longitude.get::<radian>());
+        let ecef = Coordinate::<Ecef>::from_wgs84_with_half_trig(
+            sin_half_phi,
+            cos_half_phi,
+            sin_half_lambda,
+            cos_half_lambda,
+            position.altitude().get::<uom::si::length::meter>(),
+        );
         let translation = Vector::from(ecef);
 
         // SAFETY: same safety caveat as us + we will also apply the necessary translation.
-        let rotation = unsafe { Rotation::ecef_to_enu_at(position.latitude, position.longitude) };
+        let rotation = unsafe {
+            Rotation::ecef_to_enu_from_half_trig(
+                sin_half_phi,
+                cos_half_phi,
+                sin_half_lambda,
+                cos_half_lambda,
+            )
+        };
 
         // SAFETY: this is indeed a correct transform from ECEF to an ENU at `position`.
         unsafe { Self::new(translation, rotation) }
@@ -3348,5 +3395,83 @@ mod tests {
         let acc_rev_transformed: AccelerationVector<PlaneFrd> = transform * expected_acc;
         assert_relative_eq!(acc_rev_rotated, acc);
         assert_relative_eq!(acc_rev_transformed, acc);
+    }
+
+    #[test]
+    fn ecef_to_ned_and_enu_direct_quaternion_matches_matrix() {
+        use nalgebra::{Matrix3, Vector3};
+
+        let sample_v = Vector3::new(123.4, -56.7, 89.1);
+        let vec_ned = vector!(n = m(123.4), e = m(-56.7), d = m(89.1); in PlaneNed);
+        let vec_enu = vector!(e = m(123.4), n = m(-56.7), u = m(89.1); in PlaneEnu);
+
+        for (lat_deg, lon_deg, alt_m) in [
+            (0.0, 0.0, 0.0),
+            (0.0, 180.0, 100.0),
+            (0.0, -180.0, -500.0),
+            (90.0, 0.0, 1000.0),
+            (-90.0, 0.0, 1000.0),
+            (90.0, 180.0, 2000.0),
+            (-90.0, -135.0, -3000.0),
+            (35.3619, 138.7280, 2294.0),
+            (48.8585, 360.0 + 2.2945, 35.0),
+            (-33.8688, -720.0 + 151.2093, 50.0),
+        ] {
+            let wgs = Wgs84::builder()
+                .latitude(d(lat_deg))
+                .unwrap()
+                .longitude(d(lon_deg))
+                .altitude(m(alt_m))
+                .build();
+
+            let phi = lat_deg.to_radians();
+            let lam = lon_deg.to_radians();
+            let (sp, cp) = phi.sin_cos();
+            let (sl, cl) = lam.sin_cos();
+
+            let ned_mat = Matrix3::new(
+                -cl * sp,
+                -sl,
+                -cl * cp,
+                -sl * sp,
+                cl,
+                -sl * cp,
+                cp,
+                0.0,
+                -sp,
+            );
+            let enu_mat = Matrix3::new(-sl, -cl * sp, cl * cp, cl, -sl * sp, sl * cp, 0.0, cp, sp);
+
+            let ned_tf = unsafe { RigidBodyTransform::<Ecef, PlaneNed>::ecef_to_ned_at(&wgs) };
+            let enu_tf = unsafe { RigidBodyTransform::<Ecef, PlaneEnu>::ecef_to_enu_at(&wgs) };
+
+            // Translation must match Coordinate::<Ecef>::from_wgs84 bit-for-bit
+            let expected_ecef = Vector::from(Coordinate::<Ecef>::from_wgs84(&wgs));
+            assert_eq!(ned_tf.translation(), expected_ecef);
+            assert_eq!(enu_tf.translation(), expected_ecef);
+
+            // Unit quaternion norm must stay unit within machine epsilon
+            let (nw, ni, nj, nk) = ned_tf.rotation().to_quaternion();
+            assert_relative_eq!(nw * nw + ni * ni + nj * nj + nk * nk, 1.0, epsilon = 1e-14);
+            let (ew, ei, ej, ek) = enu_tf.rotation().to_quaternion();
+            assert_relative_eq!(ew * ew + ei * ei + ej * ej + ek * ek, 1.0, epsilon = 1e-14);
+
+            // Rotation action must match textbook 3x3 matrix
+            let got_ned = ned_tf.inverse_transform(vec_ned);
+            let exp_ned = ned_mat * sample_v;
+            assert_relative_eq!(
+                got_ned,
+                vector!(x = m(exp_ned.x), y = m(exp_ned.y), z = m(exp_ned.z); in Ecef),
+                epsilon = 1e-12
+            );
+
+            let got_enu = enu_tf.inverse_transform(vec_enu);
+            let exp_enu = enu_mat * sample_v;
+            assert_relative_eq!(
+                got_enu,
+                vector!(x = m(exp_enu.x), y = m(exp_enu.y), z = m(exp_enu.z); in Ecef),
+                epsilon = 1e-12
+            );
+        }
     }
 }

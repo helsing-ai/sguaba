@@ -241,17 +241,38 @@ impl Coordinate<Ecef> {
     #[must_use]
     pub fn from_wgs84(wgs84: &Wgs84) -> Self {
         // https://en.wikipedia.org/wiki/Geographic_coordinate_conversion#From_geodetic_to_ECEF_coordinates
-        let height_h = wgs84.altitude.get::<meter>();
-        let lon_lambda = wgs84.longitude.get::<radian>();
-        let lat_phi = wgs84.latitude.get::<radian>();
+        let (sin_half_phi, cos_half_phi) = FloatMath::sin_cos(0.5 * wgs84.latitude.get::<radian>());
+        let (sin_half_lambda, cos_half_lambda) =
+            FloatMath::sin_cos(0.5 * wgs84.longitude.get::<radian>());
+        Self::from_wgs84_with_half_trig(
+            sin_half_phi,
+            cos_half_phi,
+            sin_half_lambda,
+            cos_half_lambda,
+            wgs84.altitude.get::<meter>(),
+        )
+    }
+
+    #[inline]
+    pub(crate) fn from_wgs84_with_half_trig(
+        sin_half_phi: f64,
+        cos_half_phi: f64,
+        sin_half_lambda: f64,
+        cos_half_lambda: f64,
+        height_h: f64,
+    ) -> Self {
+        let sin_phi = 2.0 * sin_half_phi * cos_half_phi;
+        let cos_phi = cos_half_phi * cos_half_phi - sin_half_phi * sin_half_phi;
+        let sin_lambda = 2.0 * sin_half_lambda * cos_half_lambda;
+        let cos_lambda = cos_half_lambda * cos_half_lambda - sin_half_lambda * sin_half_lambda;
 
         // https://en.wikipedia.org/wiki/Earth_radius#Prime_vertical
-        let cot_2_phi = 1. / lat_phi.tan().powi(2);
-        let n_phi = SEMI_MAJOR_AXIS / (1. - ECCENTRICITY_SQ / (1. + cot_2_phi)).sqrt();
+        let n_phi = SEMI_MAJOR_AXIS / FloatMath::sqrt(1. - ECCENTRICITY_SQ * sin_phi * sin_phi);
+        let horiz = (n_phi + height_h) * cos_phi;
 
-        let x = (n_phi + height_h) * lat_phi.cos() * lon_lambda.cos();
-        let y = (n_phi + height_h) * lat_phi.cos() * lon_lambda.sin();
-        let z = ((1. - ECCENTRICITY_SQ) * n_phi + height_h) * lat_phi.sin();
+        let x = horiz * cos_lambda;
+        let y = horiz * sin_lambda;
+        let z = (SQUARED_AXIS_RATIO * n_phi + height_h) * sin_phi;
 
         Self::from_nalgebra_point(Point3::new(x, y, z))
     }
@@ -342,27 +363,31 @@ impl Coordinate<Ecef> {
         // paper specifically calls out convergence problems within 50km of earth center.
         let a = SEMI_MAJOR_AXIS;
         let b = SEMI_MINOR_AXIS;
-        let a2 = FloatMath::powi(a, 2);
-        let b2 = FloatMath::powi(b, 2);
+        let a2 = SEMI_MAJOR_AXIS_SQ;
+        let b2 = b * b;
         let ab = a * b;
-        let z2 = FloatMath::powi(self.point.z, 2);
-        let x2y2 = FloatMath::powi(self.point.x, 2) + FloatMath::powi(self.point.y, 2);
+        let z2 = self.point.z * self.point.z;
+        let x2y2 = self.point.x * self.point.x + self.point.y * self.point.y;
         let r2 = x2y2;
         let r = FloatMath::sqrt(x2y2);
         let bigr2 = x2y2 + z2;
 
-        let k0 = ((FloatMath::sqrt(a2 * z2 + b2 * r2) - ab) * bigr2) / (a2 * z2 + b2 * r2);
+        let a2z2 = a2 * z2;
+        let b2r2 = b2 * r2;
+        let denom0 = a2z2 + b2r2;
+        let k0 = ((FloatMath::sqrt(denom0) - ab) * bigr2) / denom0;
         let mut k = k0;
 
+        let mut p = a + b * k;
+        let mut q = b + a * k;
+        let mut p2 = p * p;
+        let mut q2 = q * q;
+
         for _ in 0..GEODETIC_ITER_LIMIT {
-            let p = a + b * k;
-            let q = b + a * k;
-
-            let p2 = FloatMath::powi(p, 2);
-            let q2 = FloatMath::powi(q, 2);
-
-            let f_k_value = p2 * q2 - r2 * q2 - z2 * p2;
-            let f_k_derivative = 2. * (b * p * q2 + a * p2 * q - a * r2 * q - b * z2 * p);
+            let dp = p2 - r2;
+            let dq = q2 - z2;
+            let f_k_value = q2 * dp - z2 * p2;
+            let f_k_derivative = 2. * (b * p * dq + a * q * dp);
 
             // NOTE(jon): dk here is the delta to the angle of the tangent _of the earth's
             // surface_, so it will get very small very quickly.
@@ -374,14 +399,14 @@ impl Coordinate<Ecef> {
             }
 
             k += dk;
+            p = a + b * k;
+            q = b + a * k;
+            p2 = p * p;
+            q2 = q * q;
         }
 
-        let p = a + b * k;
-        let q = b + a * k;
         let lat = FloatMath::atan((a * p * self.point.z) / (b * q * r));
-        let altitude = k * FloatMath::sqrt(
-            (b2 * r2 / FloatMath::powi(p, 2)) + (a2 * z2 / FloatMath::powi(q, 2)),
-        );
+        let altitude = k * FloatMath::sqrt(b2r2 * q2 + a2z2 * p2) / (p * q);
 
         let wgs84 = Wgs84::builder()
             .latitude(Angle::new::<radian>(lat))
@@ -435,8 +460,8 @@ impl Coordinate<Ecef> {
         let y = self.point.y;
         let z = self.point.z;
 
-        let m = FloatMath::powi(x, 2) + FloatMath::powi(y, 2);
-        let n = FloatMath::powi(z, 2);
+        let m = x * x + y * y;
+        let n = z * z;
         let w = FloatMath::sqrt(m);
 
         let n_c = SQUARED_AXIS_RATIO * n;
@@ -444,28 +469,35 @@ impl Coordinate<Ecef> {
         let q = 27.0 * m * n_c * L;
 
         // Step 2
-        let p3 = FloatMath::powi(p, 3);
+        let p2 = p * p;
+        let p3 = p2 * p;
         let p3q = p3 + q;
 
         let t = if p3q >= 0.0 {
-            // TODO: Apply optimization if the point is not near the astroid
-            // See: Appendix 1: Step 2
-            //
-            // The difficulty is that the paper doesn't give a threshold for
-            // what is near the astroid.
+            // For u = sqrt(p^3 + q) + sqrt(q) and v = sqrt(p^3 + q) - sqrt(q),
+            // u * v = p^3, so cbrt(u^2) * cbrt(v^2) = cbrt(p^6) = p^2.
+            // Computing c = cbrt(u), cbrt_pos = c * c avoids both a second cbrt()
+            // call and catastrophic cancellation in sqrt(p^3 + q) - sqrt(q), while
+            // also preventing u * u underflow/overflow.
             let p3q_root = FloatMath::sqrt(p3q);
             let q_root = FloatMath::sqrt(q);
-
-            p + FloatMath::cbrt(FloatMath::powi(p3q_root + q_root, 2))
-                + FloatMath::cbrt(FloatMath::powi(p3q_root - q_root, 2))
+            let u = p3q_root + q_root;
+            let c = FloatMath::cbrt(u);
+            let cbrt_pos = c * c;
+            if cbrt_pos == 0.0 {
+                p
+            } else {
+                p + cbrt_pos + p2 / cbrt_pos
+            }
         } else {
             let qp3_root = FloatMath::sqrt(-q / p3);
             -p * (qp3_root / FloatMath::cos(FloatMath::acos(qp3_root) / 3.0))
         };
 
         // Step 3
-        let u_m = FloatMath::sqrt(36.0 * m * L + FloatMath::powi(t, 2));
-        let u_n_c = FloatMath::sqrt(36.0 * n_c * L + FloatMath::powi(t, 2));
+        let t2 = t * t;
+        let u_m = FloatMath::sqrt(36.0 * m * L + t2);
+        let u_n_c = FloatMath::sqrt(36.0 * n_c * L + t2);
         let v = u_m + u_n_c;
         let w_small = 2.0 * t + 6.0 * L + v;
 
@@ -479,7 +511,7 @@ impl Coordinate<Ecef> {
         let k = (2.0 * (t + u_n_c))
             / (w_small + FloatMath::sqrt(6.0 * L * (w_small + v + 6.0 * (m + n_c))));
         let i = k * w;
-        let s = FloatMath::sqrt(FloatMath::powi(i, 2) + n);
+        let s = FloatMath::sqrt(i * i + n);
 
         // Step 4 & 5
         let lambda =
@@ -1381,5 +1413,115 @@ mod tests {
             z = Length::new::<meter>(z),
         };
         let _ = coord.to_wgs84();
+    }
+
+    #[test]
+    fn from_wgs84_matches_prime_vertical_reference() {
+        use super::{ECCENTRICITY_SQ, SEMI_MAJOR_AXIS, SQUARED_AXIS_RATIO};
+
+        for (lat_deg, lon_deg, alt_m) in [
+            (0.0, 0.0, 0.0),
+            (0.0, 180.0, -500.0),
+            (90.0, 0.0, 1000.0),
+            (-90.0, -135.0, 5000.0),
+            (35.3619, 138.7280, 2294.0),
+            (-27.27095, 19.880389, 3000.0),
+            (48.8585, -720.0 + 2.2945, 35.0),
+        ] {
+            let wgs = Wgs84::build(Components {
+                latitude: d(lat_deg),
+                longitude: d(lon_deg),
+                altitude: m(alt_m),
+            })
+            .unwrap();
+            let got = Coordinate::<Ecef>::from_wgs84(&wgs);
+
+            let phi = lat_deg.to_radians();
+            let lam = lon_deg.to_radians();
+            let n_phi = SEMI_MAJOR_AXIS / (1.0 - ECCENTRICITY_SQ * phi.sin().powi(2)).sqrt();
+            let expected = coordinate!(
+                x = m((n_phi + alt_m) * phi.cos() * lam.cos()),
+                y = m((n_phi + alt_m) * phi.cos() * lam.sin()),
+                z = m((SQUARED_AXIS_RATIO * n_phi + alt_m) * phi.sin()),
+            );
+            assert_relative_eq!(got, expected, epsilon = m(1e-8));
+        }
+    }
+
+    #[test]
+    fn to_wgs84_fast_and_extended_agree_across_regimes() {
+        use super::L;
+        use crate::Point3;
+
+        // Fast-range agreement between Shu-Li fast path and Quan-Zhang extended path
+        for (lat_deg, lon_deg, alt_m) in [
+            (0.0, 0.0, 0.0),
+            (0.0, 180.0, -9500.0),
+            (35.3619, 138.7280, 2294.0),
+            (-45.25, -120.75, 49_500.0),
+            (89.9999, 179.9999, 12_000.0),
+            (-89.9999, -179.9999, -5_000.0),
+        ] {
+            let wgs = Wgs84::build(Components {
+                latitude: d(lat_deg),
+                longitude: d(lon_deg),
+                altitude: m(alt_m),
+            })
+            .unwrap();
+            let ecef = Coordinate::<Ecef>::from_wgs84(&wgs);
+            let fast = ecef.to_wgs84_fast();
+            let ext = ecef.to_wgs84_extended();
+
+            assert_relative_eq!(
+                fast.latitude().get::<radian>(),
+                ext.latitude().get::<radian>(),
+                epsilon = 1e-12
+            );
+            assert_relative_eq!(
+                fast.longitude().get::<radian>(),
+                ext.longitude().get::<radian>(),
+                epsilon = 1e-12
+            );
+            assert_relative_eq!(
+                fast.altitude().get::<meter>(),
+                ext.altitude().get::<meter>(),
+                epsilon = 1e-5
+            );
+        }
+
+        // Exact astroid equatorial boundary where x^2 + y^2 == L and z == 0
+        // (p == 0, q == 0, u == 0, exercising the cbrt_pos == 0.0 guard).
+        let (ax, ay) = (42697.672707179954_f64, 0.0009765624999999999_f64);
+        assert_eq!(ax * ax + ay * ay, L);
+        let astroid_edge = Coordinate::<Ecef>::from_nalgebra_point(Point3::new(ax, ay, 0.0));
+        let edge_wgs = astroid_edge.to_wgs84_extended_inner();
+        assert!(edge_wgs.latitude().get::<radian>().is_finite());
+        assert!(edge_wgs.altitude().get::<meter>().is_finite());
+        assert_relative_eq!(
+            Coordinate::<Ecef>::from_wgs84(&edge_wgs),
+            astroid_edge,
+            epsilon = m(1e-5)
+        );
+
+        // High-altitude orbital and deep-subsurface points (p3q > 0)
+        for (lat_deg, lon_deg, alt_m) in [
+            (45.0, -120.0, 35_786_000.0),
+            (-30.0, 140.0, -1_000_000.0),
+            (0.0, -90.0, 1_000_000_000.0),
+        ] {
+            let wgs = Wgs84::build(Components {
+                latitude: d(lat_deg),
+                longitude: d(lon_deg),
+                altitude: m(alt_m),
+            })
+            .unwrap();
+            let ecef = Coordinate::<Ecef>::from_wgs84(&wgs);
+            let roundtrip = ecef.to_wgs84_extended();
+            assert_relative_eq!(
+                Coordinate::<Ecef>::from_wgs84(&roundtrip),
+                ecef,
+                epsilon = m(1e-3)
+            );
+        }
     }
 }
