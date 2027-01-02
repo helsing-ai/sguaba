@@ -10,9 +10,10 @@ compile_error!(
 );
 
 /// Extension trait for f64 to provide math operations in a no-std compatible way
-pub(crate) trait FloatMath {
+pub(crate) trait FloatMath: Sized {
     fn sin(self) -> Self;
     fn cos(self) -> Self;
+    fn sin_cos(self) -> (Self, Self);
     #[allow(dead_code)]
     fn tan(self) -> Self;
     fn asin(self) -> Self;
@@ -36,6 +37,11 @@ impl FloatMath for f64 {
     #[inline]
     fn cos(self) -> Self {
         f64::cos(self)
+    }
+
+    #[inline]
+    fn sin_cos(self) -> (Self, Self) {
+        f64::sin_cos(self)
     }
 
     #[inline]
@@ -99,6 +105,11 @@ impl FloatMath for f64 {
     #[inline]
     fn cos(self) -> Self {
         libm::cos(self)
+    }
+
+    #[inline]
+    fn sin_cos(self) -> (Self, Self) {
+        libm::sincos(self)
     }
 
     #[inline]

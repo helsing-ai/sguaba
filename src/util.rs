@@ -47,10 +47,20 @@ impl BoundedAngle {
 
     fn into_bounds(angle: Angle) -> f64 {
         let out_of_bounds: f64 = angle.get::<radian>();
-        let in_bounds = Euclid::rem_euclid(&out_of_bounds, &Angle::FULL_TURN.get::<radian>());
+        let full_turn = Angle::FULL_TURN.get::<radian>();
+        // Fast path for angles already in (-2π, 2π), matching `rem_euclid` bit-for-bit
+        // while avoiding an `fmod` call on normal latitude/longitude/bearing values.
+        if (0.0..full_turn).contains(&out_of_bounds) {
+            return out_of_bounds;
+        }
+        if out_of_bounds > -full_turn && out_of_bounds < 0.0 {
+            let shifted = out_of_bounds + full_turn;
+            return if shifted == full_turn { 0.0 } else { shifted };
+        }
+        let in_bounds = Euclid::rem_euclid(&out_of_bounds, &full_turn);
         // `rem_euclid(self, rhs) == rhs` for specific inputs (e.g., `-f64::EPSILON`).
         // We correct for this explicitly to ensure we never return the upper bound.
-        if in_bounds == Angle::FULL_TURN.get::<radian>() {
+        if in_bounds == full_turn {
             0.0
         } else {
             in_bounds
@@ -166,6 +176,51 @@ mod tests {
         let out_of_bounds = Angle::new::<radian>(-f64::EPSILON);
         let sut = BoundedAngle::into_bounds(out_of_bounds);
         assert_eq!(sut, 0.0);
+    }
+
+    #[test]
+    fn bounded_angle_fast_path_matches_rem_euclid() {
+        use core::f64::consts::{FRAC_PI_2, PI, TAU};
+        use uom::num_traits::Euclid;
+
+        let samples = [
+            0.0_f64,
+            -0.0,
+            f64::MIN_POSITIVE,
+            -f64::MIN_POSITIVE,
+            f64::EPSILON,
+            -f64::EPSILON,
+            -2.0 * f64::EPSILON,
+            -FRAC_PI_2,
+            FRAC_PI_2,
+            -PI,
+            PI,
+            -1.5 * PI,
+            1.5 * PI,
+            TAU.next_down(),
+            TAU,
+            TAU.next_up(),
+            (-TAU).next_up(),
+            -TAU,
+            (-TAU).next_down(),
+            -10.0 * TAU - 0.25,
+            10.0 * TAU + 0.25,
+            -1.0e6,
+            1.0e6,
+        ];
+
+        for x in samples {
+            let got = BoundedAngle::into_bounds(Angle::new::<radian>(x));
+            let raw = Euclid::rem_euclid(&x, &TAU);
+            let expected = if raw == TAU { 0.0 } else { raw };
+            assert_eq!(
+                got.to_bits(),
+                expected.to_bits(),
+                "mismatch for x={x:?}: got={got:?} expected={expected:?}"
+            );
+        }
+
+        assert!(BoundedAngle::into_bounds(Angle::new::<radian>(f64::NAN)).is_nan());
     }
 
     #[rstest]
